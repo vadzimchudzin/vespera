@@ -827,7 +827,8 @@ class PolymarketAdapter {
     const ceiling = Math.min(1 - tick, Number(maxPrice) > 0 && Number(maxPrice) < 1 ? Number(maxPrice) : 1);
     const expected = Math.max(quote.price, swept || 0);
     const limit = Math.min(ceiling, expected + Math.max(0, slip));
-    const price = Number((Math.ceil(limit / tick - 1e-9) * tick).toFixed(priceDp));
+    const capped = Number(maxPrice) > 0 && Number(maxPrice) < 1 && limit >= ceiling - 1e-9;
+    const price = Number(((capped ? Math.floor(limit / tick + 1e-9) : Math.ceil(limit / tick - 1e-9)) * tick).toFixed(priceDp));
     const makerMicro = Math.floor(usd * 100 + 1e-9) * 10_000;
     const takerMicro = Math.floor(makerMicro / price / 100 + 1e-9) * 100;
     const shares = takerMicro / 1e6;

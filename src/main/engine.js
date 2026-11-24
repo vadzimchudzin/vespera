@@ -554,7 +554,7 @@ class Engine {
   async applySettings(input = {}) {
     const patch = normalizeSettings(input, this.settings);
     const changed = Object.keys(patch).filter((key) => JSON.stringify(patch[key]) !== JSON.stringify(this.settings[key]));
-    const tradingFields = new Set([...RISK_FIELDS, "maxEntryPrice", "dailyLossLimitUsd", "dryRun", "symbol", "timeframe", "maType", "fastPeriod", "slowPeriod", "minOpeningAtr", "minCrossTicks", "confirmCount", "fullBodyOnS", "strategyId", "privateKey", "walletAddress", "walletType", "proxyUrl", "apiKey", "apiSecret", "apiPassphrase"]);
+    const tradingFields = new Set([...RISK_FIELDS, "maxEntryPrice", "entryStyle", "holdSeconds", "dailyLossLimitUsd", "dryRun", "symbol", "timeframe", "maType", "fastPeriod", "slowPeriod", "minOpeningAtr", "minCrossTicks", "confirmCount", "fullBodyOnS", "strategyId", "privateKey", "walletAddress", "walletType", "proxyUrl", "apiKey", "apiSecret", "apiPassphrase"]);
     const positionActive = this._opening || this.openBet() || this.liveBet || this.paper.openBet || this._testPositionActive() || this.journal.pendingOrder();
     const lockedField = changed.find((key) =>
       (positionActive && tradingFields.has(key)) ||
@@ -2095,7 +2095,8 @@ class Engine {
     if (this.mode === "auto") this._venueOk();
     const schedule = quote ? { rate: quote.feeRate, exponent: quote.feeExponent } : undefined;
     const maxPrice = maxEntryPriceOf(this.settings.maxEntryPrice);
-    if (quote && maxPrice < 1 && Number(quote.price) > maxPrice) {
+    const isRestingLimit = this.mode === "auto" && this.settings.entryStyle === "limit";
+    if (quote && maxPrice < 1 && Number(quote.price) > maxPrice && !isRestingLimit) {
       this.risk.onSkip();
       this.status = "watching";
       this.journal.write({ type: "skip", reason: "price_above_max", price: quote.price, maxEntryPrice: maxPrice, signal: ev.signal, openTs: bar.openTs });
@@ -2103,7 +2104,9 @@ class Engine {
       this.emit("skip", { ...ev, reason: "price_above_max", bar });
       return null;
     }
-    const entryPrice = quote ? quote.price : undefined;
+    const entryPrice = quote
+      ? (isRestingLimit && maxPrice < 1 ? Math.min(Number(quote.price), maxPrice) : Number(quote.price))
+      : undefined;
     const planned = this.risk.size(entryPrice, schedule).toFixed(2);
     const maxTotalCostUsd = this._entryBudget();
     // The venue refuses an order below its minimum lot (5 shares by default). Sizing
@@ -2263,6 +2266,13 @@ class Engine {
         return order;
       } catch (err) {
         if (!err.ambiguous && !accepted) this.journal.completeOrder(clientOrderId);
+        if (err && err.code === "resting_unfilled") {
+          this.risk.onSkip();
+          this.status = "watching";
+          this.journal.write({ type: "skip", reason: "resting_unfilled", signal: ev.signal, openTs: bar.openTs });
+          this.emit("skip", { ...ev, reason: "resting_unfilled", bar });
+          return null;
+        }
         const message = String(err.message || err);
         this.journal.write({ type: "order_error", mode: "auto", code: err.code || null, message });
         this.status = "watching";

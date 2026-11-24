@@ -214,6 +214,51 @@ async function run() {
     );
   }
 
+  // A resting limit entry with maxEntryPrice below the current ask MUST still post a GTC limit
+  // at maxEntryPrice instead of skipping with price_above_max.
+  {
+    const seen = [];
+    const e = new Engine({
+      userDataDir: dir(),
+      holdPollMs: 1,
+      settings: { mode: "auto", dryRun: false, baseUsd: "5.00", maxSteps: 6, entryStyle: "limit", holdSeconds: 5, maxEntryPrice: 0.5 },
+      market: { bars: [], on() {}, start() {}, stop() {} },
+      live: {
+        hasPrivateKey() { return true; },
+        async getQuote() { return { ok: true, price: 0.58, minOrderSize: 5, asks: [{ price: "0.58", size: "100" }] }; },
+        async marketBuy(p) {
+          seen.push(p);
+          return { ok: true, live: true, resting: true, orderId: HASH, sizeUsd: p.sizeUsd, shares: 10, limitPrice: p.maxPrice, price: p.maxPrice, tokenId: "t1", slug: "s1" };
+        },
+        async probeOrder() { return { ok: true, status: "MATCHED", matched: 10, size: 10 }; },
+        async settleResting() {
+          return { side: "DOWN", orderId: HASH, sizeUsd: "5.000000", shares: 10, price: 0.5, entryPrice: 0.5, payout: 2, feeUsd: "0.01", filled: true, partial: false, orderStatus: "MATCHED" };
+        },
+      },
+    });
+    e.running = true;
+    await e._openFromSignal({ signal: "DOWN", reason: "test" }, roundBar());
+    assert.strictEqual(seen.length, 1, "limit order must be placed even when current ask > maxEntryPrice");
+    assert.strictEqual(seen[0].orderType, "GTC");
+    assert.strictEqual(seen[0].maxPrice, 0.5);
+    assert.ok(!e.journal.entries.some((x) => x.reason === "price_above_max"), "must not skip with price_above_max in limit mode");
+    assert.strictEqual(bets(e).length, 1, "filled resting limit order is booked");
+  }
+
+  // _sizeFromSignal caps the resting GTC limit price at maxPrice without rounding above it.
+  {
+    const venue = new PolymarketAdapter({
+      privateKey: "0x" + "1".repeat(64),
+      walletAddress: "0x" + "2".repeat(40),
+      walletType: "DEPOSIT_WALLET",
+      apiKey: "k", apiSecret: "s", apiPassphrase: "p",
+    });
+    venue.getQuote = async () => ({ ok: true, price: 0.58, tickSize: 0.01, minOrderSize: 5, feeRate: 0.07, feeExponent: 1, asks: [{ price: "0.58", size: "100" }], tokenId: "12345678901234567890", slug: "s1" });
+    const sized = await venue._sizeFromSignal({ side: "DOWN", sizeUsd: "5.00", round: { openTs: 1 }, maxPrice: 0.50 });
+    assert.strictEqual(sized.quote.limitPrice, 0.5, "limit price rests at maxPrice");
+    assert.strictEqual(sized.quote.price, 0.5, "expected fill price is capped at maxPrice");
+  }
+
   for (const value of dirs) fs.rmSync(value, { recursive: true, force: true });
   console.log("resting order tests ok");
 }
