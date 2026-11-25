@@ -3,7 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { validateSetupSettings, fingerprint } = require("./setupStore");
+const { validateSetupSettings, fingerprint, upgradeVersion } = require("./setupStore");
 const { INTERVAL_MS } = require("./markets");
 
 const MAX_RUNS = 30;
@@ -76,6 +76,15 @@ function validateState(state) {
 
 function emptyState() { return { version: 1, runs: [] }; }
 
+/**
+ * Runs keep a copy of the setup they were started with, so a run saved before a
+ * setup field existed needs the same upgrade the setup library applies on read.
+ */
+function upgradeState(state) {
+  if (!isObject(state) || !Array.isArray(state.runs)) return state;
+  return { ...state, runs: state.runs.map((run) => (isObject(run) && isObject(run.setup) ? { ...run, setup: upgradeVersion(run.setup) } : run)) };
+}
+
 class ResearchStore {
   constructor(root) {
     this.root = root;
@@ -94,7 +103,7 @@ class ResearchStore {
     if (!stat.isFile() || stat.isSymbolicLink() || (process.platform !== "win32" && (stat.mode & 0o077)) || stat.size > MAX_STATE_BYTES) {
       throw fail("research_store_permissions_invalid");
     }
-    try { return validateState(JSON.parse(fs.readFileSync(this.file, "utf8"))); }
+    try { return validateState(upgradeState(JSON.parse(fs.readFileSync(this.file, "utf8")))); }
     catch (error) { if (error.code?.startsWith("research_store_")) throw error; throw fail("research_store_corrupt"); }
   }
 

@@ -403,4 +403,4 @@ function settingsFromEngine(engine) {
   return validateSetupSettings(Object.fromEntries(SETUP_FIELDS.map((key) => [key, values[key]])));
 }
 
-module.exports = { SetupStore, SETUP_FIELDS, settingsFromEngine, fingerprint, validateSetupSettings, MAX_IMPORT_BYTES };
+module.exports = { SetupStore, SETUP_FIELDS, settingsFromEngine, fingerprint, validateSetupSettings, upgradeVersion, MAX_IMPORT_BYTES };
