@@ -33,6 +33,10 @@ class ExecutionRouter {
     }
     this.timer = setInterval(() => this.poll().catch(() => {}), pollMs);
     this.timer.unref?.();
+    // The heartbeat runs on its own clock: a poll stuck behind a slow snapshot (the server queues it after
+    // long commands) must not make a running desktop look disconnected.
+    this.beatTimer = setInterval(() => this.beat().catch(() => {}), pollMs);
+    this.beatTimer.unref?.();
     if (this.configured()) this.poll().catch(() => {});
     this.syncTelegram();
     this.syncResearch();
@@ -259,6 +263,16 @@ class ExecutionRouter {
     return status;
   }
 
+  async beat() {
+    if (this.beating || this.mode !== "server" || this.connection.value.transition || !this.configured()) return;
+    this.beating = true;
+    try {
+      await this.client().request("/v1/heartbeat", { deviceId: this.connection.value.deviceId });
+    } finally {
+      this.beating = false;
+    }
+  }
+
   async poll() {
     if (this.polling || this.switching || !this.configured()) return;
     this.polling = true;
@@ -391,6 +405,7 @@ class ExecutionRouter {
   }
   dispose() {
     clearInterval(this.timer);
+    clearInterval(this.beatTimer);
     this.host.dispose();
   }
 }

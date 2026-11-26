@@ -796,7 +796,7 @@ class PolymarketAdapter {
    * Turn an engine signal into a priced, size-checked CLOB order.
    * Amounts are USDC micro-units (6 decimals).
    */
-  async _sizeFromSignal({ side = "UP", sizeUsd, round, slippage, maxPrice } = {}) {
+  async _sizeFromSignal({ side = "UP", sizeUsd, round, slippage, maxPrice, orderType } = {}) {
     const quote = await this.getQuote({
       side,
       tsMs: round && round.openTs ? round.openTs : Date.now(),
@@ -829,8 +829,19 @@ class PolymarketAdapter {
     const limit = Math.min(ceiling, expected + Math.max(0, slip));
     const capped = Number(maxPrice) > 0 && Number(maxPrice) < 1 && limit >= ceiling - 1e-9;
     const price = Number(((capped ? Math.floor(limit / tick + 1e-9) : Math.ceil(limit / tick - 1e-9)) * tick).toFixed(priceDp));
-    const makerMicro = Math.floor(usd * 100 + 1e-9) * 10_000;
-    const takerMicro = Math.floor(makerMicro / price / 100 + 1e-9) * 100;
+    const makerCents = Math.floor(usd * 100 + 1e-9);
+    let makerMicro, takerMicro;
+    if (orderType === "GTC") {
+      // A resting order's price is maker / taker and must sit on the tick: shares in whole
+      // cents and maker = shares × price, never the stake divided by the price.
+      const priceMicro = Math.round(price * 1e6);
+      const centiShares = Math.floor((makerCents * 1e6) / priceMicro + 1e-9);
+      takerMicro = centiShares * 10_000;
+      makerMicro = Math.round((centiShares * priceMicro) / 100);
+    } else {
+      makerMicro = makerCents * 10_000;
+      takerMicro = Math.floor(makerMicro / price / 100 + 1e-9) * 100;
+    }
     const shares = takerMicro / 1e6;
     if (shares < quote.minOrderSize) {
       const minUsd = Math.ceil(quote.minOrderSize * price * 100) / 100;
