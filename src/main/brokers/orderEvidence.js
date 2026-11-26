@@ -37,18 +37,35 @@ async function inspectOrder(client, pending, walletAddress) {
     const matches = rows.filter((row) => row?.id === id);
     if (matches.length !== 1) return fail("trade_evidence_incomplete");
     const trade = matches[0];
-    if (!same(trade.taker_order_id, prepared.orderId) || String(trade.asset_id) !== String(prepared.tokenId) ||
-        String(trade.side).toUpperCase() !== "BUY" || String(trade.trader_side).toUpperCase() !== "TAKER") return fail("trade_identity_mismatch");
+    // A resting (GTC) order that someone else hits is the MAKER of that trade: the
+    // trade's own side/asset/size/price then describe the taker (who may even be
+    // buying the opposite outcome), and our part is our row in maker_orders.
+    const role = String(trade.trader_side).toUpperCase();
+    let legs;
+    if (role === "TAKER") {
+      if (!same(trade.taker_order_id, prepared.orderId) || String(trade.asset_id) !== String(prepared.tokenId) ||
+          String(trade.side).toUpperCase() !== "BUY") return fail("trade_identity_mismatch");
+      legs = [{ size: trade.size, price: trade.price, feeBps: trade.fee_rate_bps, taker: true }];
+    } else if (role === "MAKER") {
+      const own = (Array.isArray(trade.maker_orders) ? trade.maker_orders : []).filter((m) => m && same(m.order_id, prepared.orderId));
+      if (!own.length || own.some((m) => (m.maker_address && !same(m.maker_address, prepared.maker)) ||
+          String(m.asset_id) !== String(prepared.tokenId) || String(m.side).toUpperCase() !== "BUY")) return fail("trade_identity_mismatch");
+      legs = own.map((m) => ({ size: m.matched_amount, price: m.price, feeBps: m.fee_rate_bps ?? "0", taker: false }));
+    } else return fail("trade_identity_mismatch");
     if (statusOf(trade.status) !== "CONFIRMED") return fail("trade_not_final");
-    const size = Number(trade.size);
-    const price = Number(trade.price);
-    if (!positive(trade.size) || !positive(trade.price) || price >= 1 || price > Number(prepared.limitPrice) + 1e-8) return fail("trade_amount_invalid");
-    if (trade.fee_rate_bps == null || trade.fee_rate_bps === "" || !Number.isFinite(Number(trade.fee_rate_bps)) || Number(trade.fee_rate_bps) < 0) return fail("order_fee_unproven");
-    const rate = Number(trade.fee_rate_bps) / 10000;
-    if (!Number.isFinite(Number(prepared.feeRate)) || Math.abs(rate - Number(prepared.feeRate)) > 1e-8) return fail("order_fee_schedule_mismatch");
-    shares += size;
-    spent += size * price;
-    fee += takerFee(size, price, { rate, exponent });
+    for (const leg of legs) {
+      const size = Number(leg.size);
+      const price = Number(leg.price);
+      if (!positive(leg.size) || !positive(leg.price) || price >= 1 || price > Number(prepared.limitPrice) + 1e-8) return fail("trade_amount_invalid");
+      if (leg.feeBps == null || leg.feeBps === "" || !Number.isFinite(Number(leg.feeBps)) || Number(leg.feeBps) < 0) return fail("order_fee_unproven");
+      const rate = Number(leg.feeBps) / 10000;
+      // Takers pay the market's schedule saved with the order; a maker fill carries
+      // the venue's maker rate (zero on crypto rounds) and is booked as reported.
+      if (leg.taker && (!Number.isFinite(Number(prepared.feeRate)) || Math.abs(rate - Number(prepared.feeRate)) > 1e-8)) return fail("order_fee_schedule_mismatch");
+      shares += size;
+      spent += size * price;
+      fee += rate > 0 ? takerFee(size, price, { rate, exponent }) : 0;
+    }
   }
   if (Math.abs(shares - matched) > 1e-6 || spent > Number(prepared.sizeUsd) + 1e-6 || !Number.isFinite(spent)) return fail("trade_evidence_incomplete");
   return {

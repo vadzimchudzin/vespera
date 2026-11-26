@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.3 — 2026-11-26
+
+### Fixed
+
+- **A resting limit that someone else filled paused trading with `order_outcome_unknown: trade_identity_mismatch`.** A resting (GTC) entry that rests on the book is the *maker* of the trade that fills it. Fill evidence only accepted trades where our order was the taker (`taker_order_id` = our order, `trader_side = TAKER`), so a partial or full fill of a resting order was treated as unproven: the session paused, the pending order stayed unresolved and the real position on Polymarket was not booked. Fill evidence now reads maker trades from our own row in `maker_orders` (order id, wallet, token, side, matched amount, price, maker fee rate) — the trade's top-level side/asset/size/price describe the taker, who may be buying the opposite outcome. A mix of a taker part (crossed at post) and maker fills is summed. Identity checks are unchanged in strictness: a maker row for another order, wallet, token or side is still rejected. A pending order left by this bug reconciles through **Check order** once 0.31.3 runs.
+- **An unknown order outcome is no longer logged as "Polymarket unavailable".** The venue had answered; only the fill was unproven. The session still pauses until the order is checked, but the venue-failure counter is not raised, so the message no longer points at connectivity or a region block.
+
 ## 0.31.0 — 2026-11-20
 
 ### Added

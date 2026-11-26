@@ -2359,6 +2359,9 @@ class Engine {
       return;
     }
     if (code === "round_closed" || code === "resting_unfilled") return;
+    // The venue answered; only the fill is unproven. The caller pauses for a check of
+    // the order — counting it as "Polymarket unavailable" points at the wrong problem.
+    if (err && err.ambiguous) return;
     if (code === "clob_order_rejected" && status !== 0 && !(status >= 500)) {
       this.orderRejects += 1;
       if (this.orderRejects >= REJECT_LIMIT) this.pause(`orders_rejected: ${message}`);

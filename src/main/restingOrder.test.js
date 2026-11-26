@@ -104,6 +104,62 @@ async function run() {
     assert.ok(!e.journal.pendingOrder(), "a clean skip leaves no pending order behind");
   }
 
+  // Reported in the field: the order rested, another trader hit part of it (we are the
+  // MAKER of that trade), the window closed and the rest was withdrawn. The confirmed
+  // maker trade must book the partial position — not pause with trade_identity_mismatch
+  // and not be logged as "Polymarket unavailable".
+  {
+    const wallet = `0x${"1".repeat(40)}`;
+    const venue = new PolymarketAdapter({
+      privateKey: `0x${"11".repeat(32)}`, walletAddress: wallet, apiKey: "k", apiSecret: "cw==", apiPassphrase: "p",
+      client: {
+        configure() {},
+        async getOrder() {
+          return { ok: true, json: { id: HASH, maker_address: wallet, asset_id: "t1", side: "BUY", status: "CANCELED", size_matched: "6", original_size: "9.52", associate_trades: ["m1"] } };
+        },
+        async getTrade() {
+          return { ok: true, json: [{ id: "m1", taker_order_id: `0x${"b".repeat(64)}`, asset_id: "t2", side: "BUY", trader_side: "MAKER", status: "CONFIRMED",
+            size: "6", price: "0.58", fee_rate_bps: "700",
+            maker_orders: [{ order_id: HASH, maker_address: wallet, asset_id: "t1", side: "BUY", matched_amount: "6", price: "0.42", fee_rate_bps: "0" }] }] };
+        },
+      },
+    });
+    const cancelled = [];
+    const e = engine({
+      async getQuote() { return { ok: true, price: 0.42, limitPrice: 0.42, sizeUsd: "4.00", feeRate: 0.07, feeExponent: 1, minOrderSize: 5, asks: [{ price: "0.5", size: "100" }] }; },
+      async marketBuy(p) {
+        return { ok: true, live: true, resting: true, orderId: HASH, sizeUsd: p.sizeUsd, shares: 9.52, limitPrice: 0.42, price: 0.42, tokenId: "t1", slug: "s1" };
+      },
+      async probeOrder() { return cancelled.length ? { ok: true, status: "CANCELED", matched: 6, size: 9.52 } : { ok: true, status: "LIVE", matched: 6, size: 9.52 }; },
+      async cancelOrder(id) { cancelled.push(id); return { ok: true }; },
+      settleResting: (args) => venue.settleResting(args),
+    });
+    e.running = true;
+    await e._openFromSignal(signal, roundBar());
+    assert.deepStrictEqual(cancelled, [HASH], "the unfilled rest is withdrawn");
+    assert.strictEqual(bets(e).length, 1, `the partial maker fill is booked (pause: ${e.pauseReason})`);
+    assert.strictEqual(e.liveBet.shares, 6);
+    assert.strictEqual(e.liveBet.entryPrice, 0.42);
+    assert.strictEqual(e.running, true, "a proven fill does not pause the session");
+    assert.ok(!e.journal.pendingOrder(), "nothing is left unresolved");
+    assert.ok(!e.journal.entries.some((x) => x.type === "venue_failure"), "a reconciled fill is not a venue failure");
+  }
+
+  // An ambiguous outcome pauses for a check but is not reported as the venue being down.
+  {
+    const e = engine({
+      async probeOrder() { return { ok: true, status: "CANCELED", matched: 6, size: 10 }; },
+      async cancelOrder() { return { ok: true }; },
+      async settleResting() { const err = new Error("order_outcome_unknown: trade_lookup_unavailable"); err.code = "order_outcome_unknown"; err.ambiguous = true; throw err; },
+    });
+    e.running = true;
+    await e._openFromSignal(signal, roundBar());
+    assert.strictEqual(e.running, false);
+    assert.ok(/order_outcome_unknown/.test(String(e.pauseReason)), e.pauseReason);
+    assert.ok(e.journal.pendingOrder(), "the order stays pending until it is reconciled");
+    assert.ok(!e.journal.entries.some((x) => x.type === "venue_failure"), "an unknown outcome is not 'Polymarket unavailable'");
+  }
+
   // A cancel that fails leaves a live order: the session stops instead of trading blind.
   {
     const e = engine({
