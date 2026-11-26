@@ -337,6 +337,27 @@ async function run() {
   assert.equal(await ask({ liveBalance: { ok: true, value: "47.25", source: "live", pulsing: false, stale: true, at: 1 } }, { ru: true, command: "/balance" }),
     "Баланс: $47.25 · кошелёк Polymarket · последнее известное");
 
+  // "Check order" books an unknown order only on the venue's proof and says what it found.
+  async function check(answer, { ru = true, via = "button" } = {}) {
+    const checkStore = createStore();
+    checkStore.write({ ...checkStore.read(), token: TOKEN, enabled: true, admins: ["111"] });
+    const checkHost = fakeHost();
+    const plain = checkHost.call.bind(checkHost);
+    checkHost.call = async (method, args) => (method === "reconcilePendingOrder" ? (checkHost.calls.push({ method, args }), answer) : plain(method, args));
+    if (ru) checkHost.engine = { settings: { locale: "ru" } };
+    await bot(checkStore, checkHost).processUpdate(via === "button" ? callback(1, "111", "action:check") : privateMessage(1, "111", "/check"));
+    return { text: checkStore.read().outbox.at(-1).text, calls: checkHost.calls.map((c) => c.method) };
+  }
+  const booked = await check({ ok: true, kind: "filled", clientOrderId: "2026-11-26-5m-1795678500000-UP-1",
+    fill: { side: "UP", shares: 9.507585, sizeUsd: "3.993186", price: 0.42000003 }, state: { status: "paused" } });
+  assert.deepEqual(booked.calls, ["reconcilePendingOrder"]);
+  assert.match(booked.text, /^Ордер подтверждён Polymarket: UP 9\.51 @ 0\.42 \(\$3\.99\)/);
+  const unproven = await check({ ok: false, reason: "order_fill_unproven", clientOrderId: "c-1" }, { via: "command" });
+  assert.match(unproven.text, /не подтверждён Polymarket \(order_fill_unproven\)\. Ничего не записано/);
+  assert.equal((await check({ ok: false, reason: "no_pending_order" }, { ru: false })).text, "No unresolved order.");
+  const menuRows = new TelegramBot({ store: createStore(), host: { engine: { settings: { locale: "ru" } } }, getOwner: () => ({ owner: "server" }) })._menuKeyboard("111");
+  assert.ok(menuRows.flat().some((b) => b.text === "Проверить ордер" && b.callback_data === "action:check"));
+
   for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   console.log("telegram bot tests ok");
 }

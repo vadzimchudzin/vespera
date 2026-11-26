@@ -1549,6 +1549,14 @@ class Engine {
     return settled;
   }
 
+  /** A round that closed long ago need not wait for the regular polling delay. */
+  expediteFinalReconciliation() {
+    if (this._disposed || !this.finalPending || this._finalReconcileBusy) return;
+    if (this._finalReconcileTimer) clearTimeout(this._finalReconcileTimer);
+    this._finalReconcileTimer = null;
+    this._scheduleFinalReconciliation(0);
+  }
+
   /** Keep final-result polling independent of the trading Start/Stop state. */
   _scheduleFinalReconciliation(delayMs = FINAL_RECONCILE_DELAY_MS) {
     if (this._disposed || !this.finalPending || this._finalReconcileTimer) return;

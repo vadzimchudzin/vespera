@@ -532,6 +532,17 @@ class ClobClient {
     const qs = new URLSearchParams({ id: String(tradeId), maker_address: String(makerAddress) });
     return this.authGet(`/data/trades?${qs}`);
   }
+
+  /** One page of our trade history, filtered by maker_address / asset_id / market. */
+  async listTrades(filter = {}, cursor = "") {
+    const qs = new URLSearchParams();
+    for (const key of ["maker_address", "asset_id", "market", "before", "after"]) {
+      if (filter[key] != null && filter[key] !== "") qs.set(key, String(filter[key]));
+    }
+    if (!qs.get("maker_address")) throw new Error("maker_address_required");
+    if (cursor) qs.set("next_cursor", String(cursor));
+    return this.authGet(`/data/trades?${qs}`);
+  }
 }
 
 module.exports = {

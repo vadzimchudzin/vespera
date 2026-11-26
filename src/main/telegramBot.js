@@ -353,6 +353,7 @@ class TelegramBot {
       [button(ru ? "Статус" : "Status", "status"), button(ru ? "Баланс" : "Balance", "balance")],
       [button(ru ? "Старт" : "Start", "start"), button(ru ? "Стоп" : "Stop", "stop")],
       [button(ru ? "Новая серия" : "New series", "new"), button(ru ? "Стратегия" : "Strategy", "strategy")],
+      [button(ru ? "Проверить ордер" : "Check order", "check")],
       [button(ru ? "Настройки" : "Settings", "settings"), ...(this._root(this._config()) === userId ? [button(ru ? "Админка" : "Admin", "admin")] : [])],
     ];
     return rows;
@@ -377,10 +378,11 @@ class TelegramBot {
     if (name === "/start") return this._start(chatId, userId);
     if (name === "/stop") return this._stop(chatId);
     if (name === "/new") return this._newSeries(chatId, userId);
+    if (name === "/check") return this._checkOrder(chatId);
     if (name === "/mode") return this._mode(chatId, params[0]);
     if (name === "/strategy") return this._strategy(chatId, params[0]);
     if (name === "/settings") return this._settings(chatId, params);
-    return this._reply(chatId, "Commands: /menu /status /balance /start /stop /new /mode paper|auto /strategy [id] /settings field=value");
+    return this._reply(chatId, "Commands: /menu /status /balance /start /stop /new /check /mode paper|auto /strategy [id] /settings field=value");
   }
 
   async _pair(userId, chatId, code) {
@@ -473,7 +475,7 @@ class TelegramBot {
       await this._adminCommand(action === "approve" ? "/approve" : "/deny", [target], chatId, config);
       return;
     }
-    const actionMatch = /^action:(status|balance|start|stop|new|strategy|settings|admin|requests|users)$/.exec(data);
+    const actionMatch = /^action:(status|balance|start|stop|new|check|strategy|settings|admin|requests|users)$/.exec(data);
     if (actionMatch) {
       const action = actionMatch[1];
       if (["admin", "requests", "users"].includes(action) && root !== userId) return this._reply(chatId, "Only the root administrator can manage access.");
@@ -482,6 +484,7 @@ class TelegramBot {
       if (action === "start") return this._start(chatId, userId);
       if (action === "stop") return this._stop(chatId);
       if (action === "new") return this._newSeries(chatId, userId);
+      if (action === "check") return this._checkOrder(chatId);
       if (action === "strategy") return this._strategy(chatId);
       if (action === "settings") return this._settings(chatId, []);
       if (action === "admin") return this._reply(chatId, "Administrator tools", [
@@ -570,6 +573,33 @@ class TelegramBot {
     const state = await this._call("stop");
     this.host.setTelegramDesiredRunning?.(false);
     return this._reply(chatId, `Stopped. Current status: ${state.status || "stopped"}.`);
+  }
+
+  // Reconcile an order whose outcome is unknown against Polymarket's confirmed trades.
+  // Nothing is booked on a guess: without venue proof the order stays pending.
+  async _checkOrder(chatId) {
+    if (!this._requireServer()) return this._serverOnly(chatId);
+    const ru = (this.host?.engine?.settings?.locale || this.host?.store?.value?.locale) === "ru";
+    let result;
+    try { result = await this._call("reconcilePendingOrder"); }
+    catch (error) { result = { ok: false, reason: error?.code || "inspection_failed" }; }
+    if (result?.reason === "no_pending_order") return this._reply(chatId, ru ? "Неразобранных ордеров нет." : "No unresolved order.");
+    if (!result?.ok) {
+      return this._reply(chatId, ru
+        ? `Ордер ${result?.clientOrderId || ""} пока не подтверждён Polymarket (${result?.reason || "unknown"}). Ничего не записано; повторите позже.`
+        : `Order ${result?.clientOrderId || ""} is not confirmed by Polymarket yet (${result?.reason || "unknown"}). Nothing was booked; try again later.`);
+    }
+    const fill = result.fill || {};
+    const shares = Number(fill.shares);
+    const amount = Number(fill.sizeUsd);
+    const price = Number(fill.price);
+    const what = Number.isFinite(shares) && Number.isFinite(amount)
+      ? `${fill.side || ""} ${shares.toFixed(2)} @ ${Number.isFinite(price) ? price.toFixed(2) : "?"} ($${amount.toFixed(2)})`.trim()
+      : (result.clientOrderId || "");
+    const status = result.state?.status || "";
+    return this._reply(chatId, ru
+      ? `Ордер подтверждён Polymarket: ${what}. Запись восстановлена${status ? `, статус: ${status}` : ""}. Итог раунда записывается по данным Polymarket; затем можно нажать «Старт».`
+      : `Order confirmed by Polymarket: ${what}. Booked${status ? `, status: ${status}` : ""}. The round result is recorded from Polymarket; then press Start.`);
   }
 
   async _newSeries(chatId, userId) {

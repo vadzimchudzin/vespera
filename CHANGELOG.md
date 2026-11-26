@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.31.4 — 2026-11-26
+
+### Fixed
+
+- **An unknown order from a closed round could never be reconciled: the session stayed paused with `order_outcome_unknown`.** Once a round has closed Polymarket purges the order from `GET /data/order` and answers with an empty body, which was read as "lookup unavailable" on every check. For a closed round the fill is now proven from our own trade history (`/data/trades` for our wallet within the round's time window): every CONFIRMED trade that names the order is summed, as taker or as maker. While the round is still open an empty answer proves nothing and the order stays pending; no trade naming the order leaves it unproven. Nothing is booked on a guess.
+- **Maker fills from the venue were refused even when the order was still available.** Polymarket leaves `fee_rate_bps` empty on maker rows (makers pay no fee) and reports prices as floats (`0.4200001236066324` for a 0.42 limit). These were rejected as `order_fee_unproven` / `trade_amount_invalid`; an empty maker fee now counts as zero and prices are compared to the limit within 1e-6. 0.31.3's tests used idealised rows; the new tests use Polymarket's actual answers for the order that paused a session on 2026-11-26.
+
+### Added
+
+- **Telegram: "Check order" button and `/check`.** Reconciles the pending order against Polymarket in one tap: books the confirmed fill, releases the unknown-order lock and, for a round that has already closed, records its result from Polymarket right away. Without venue proof it books nothing and says why. Previously this was only possible from the desktop app.
+
 ## 0.31.3 — 2026-11-26
 
 ### Fixed

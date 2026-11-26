@@ -289,6 +289,24 @@ class ExecutionHost {
         return { ...result, clientOrderId: e.journal.pendingOrder()?.clientOrderId || null };
       }
       case "resolvePendingOrder": return e.resolvePendingOrder(args[0] || {});
+      case "reconcilePendingOrder": {
+        // One tap from Telegram: book the order only when the venue's confirmed trades prove the fill.
+        const pending = e.journal.pendingOrder();
+        if (!pending) return { ok: false, reason: "no_pending_order" };
+        const inspected = await e.inspectPendingOrder();
+        if (!inspected?.ok || !["filled", "sold"].includes(inspected.kind) || !inspected.evidence?.orderId) {
+          return { ok: false, reason: inspected?.reason || inspected?.kind || "inspection_failed", clientOrderId: pending.clientOrderId };
+        }
+        const resolved = await e.resolvePendingOrder({ clientOrderId: pending.clientOrderId, orderId: inspected.evidence.orderId, confirm: true });
+        // A round that closed long ago settles now instead of on the next candle.
+        const roundBar = e.liveBet && (e.market?.bars || []).find((bar) => bar.closeTs === e.liveBet.roundCloseTs);
+        if (resolved?.ok && roundBar) {
+          e._settleIfOpen(roundBar);
+          e.expediteFinalReconciliation();
+          return { ...resolved, state: e.snapshot(), kind: inspected.kind, fill: inspected.order || inspected.sale || null, clientOrderId: pending.clientOrderId };
+        }
+        return { ...resolved, kind: inspected.kind, fill: inspected.order || inspected.sale || null, clientOrderId: pending.clientOrderId };
+      }
       case "reconcileFinalSettlement": return e.reconcileFinalSettlement({ attempts: 1 });
       case "setMode":
         await e.setMode(args[0]);

@@ -17,7 +17,7 @@ const METHODS = new Set([
   "researchStatus", "runBacktest", "startPaperRuns", "stopPaperRun", "researchReport", "exportResearch",
   "listSetups", "saveSetup", "applySetup", "copySetup", "importSetup", "exportSetup",
   "renameSetup", "deleteSetup",
-  "inspectPendingOrder", "resolvePendingOrder", "reconcileFinalSettlement",
+  "inspectPendingOrder", "resolvePendingOrder", "reconcilePendingOrder", "reconcileFinalSettlement",
   "snapshot", "warmChart", "start", "stop", "setMode", "confirmLot", "ping", "connect", "testOrder",
   "deriveKeys", "setStrategy", "resetPaper", "getSettings", "saveSettings", "exportCsv", "depositAssets",
   "depositAddress", "depositStatus",
@@ -533,7 +533,7 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
       }));
       if (url.pathname === "/v1/command") return send(res, 200, await (["aiModels", "aiRecommend", "aiLocalPull"].includes(body.method) ? (work) => { authorize(req); return work(); } : (work) => authorizedSerial(req, work))(async () => {
         const id = requestId(body);
-        if (owner.resetPending && !["stop", "inspectPendingOrder", "resolvePendingOrder", "reconcileFinalSettlement"].includes(body.method)) throw new ServiceError("reset_in_progress", 409);
+        if (owner.resetPending && !["stop", "inspectPendingOrder", "resolvePendingOrder", "reconcilePendingOrder", "reconcileFinalSettlement"].includes(body.method)) throw new ServiceError("reset_in_progress", 409);
         const device = deviceId(body);
         if (owner.deviceId !== device) throw new ServiceError("owner_device_mismatch", 409);
         if (owner.owner !== "server") throw new ServiceError("not_server_owner", 409);

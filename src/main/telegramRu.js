@@ -31,7 +31,7 @@ const EXACT = new Map(Object.entries({
   "Access is not approved. Request access to use the shared trading book.": "Доступ не подтверждён. Запросите доступ к общему счёту.",
   "Only the root administrator can manage access.": "Доступом управляет только главный администратор.",
   "Choose a control. Trading actions still follow execution ownership and risk checks.": "Выберите действие. Торговые команды проходят те же проверки исполнителя и рисков.",
-  "Commands: /menu /status /balance /start /stop /new /mode paper|auto /strategy [id] /settings field=value": "Команды: /menu /status /balance /start /stop /new /mode paper|auto /strategy [id] /settings поле=значение",
+  "Commands: /menu /status /balance /start /stop /new /check /mode paper|auto /strategy [id] /settings field=value": "Команды: /menu /status /balance /start /stop /new /check /mode paper|auto /strategy [id] /settings поле=значение",
   "Pairing is unavailable; ask the desktop app to create a new code.": "Привязка недоступна: создайте новый код в приложении.",
   "You are now the root administrator. Use the menu below to control the shared book.": "Вы — главный администратор. Управление — в меню ниже.",
   "Pairing code is invalid, expired, or already used.": "Код привязки неверный, просрочен или уже использован.",
