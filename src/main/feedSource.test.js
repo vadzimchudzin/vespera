@@ -2,7 +2,7 @@
 
 /**
  * Candle source: Binance.com first, the official market-data mirror second, Binance.US only as a flagged
- * last resort. A degraded feed refuses real-money Start and never places a real order.
+ * last resort. A degraded feed is flagged and journaled; trading continues (owner decision 2026-12-01).
  */
 
 const assert = require("assert");
@@ -101,49 +101,91 @@ const HEALTHY = { rest: COM, ws: "wss://data-stream.binance.vision", degraded: f
     md.stop();
   }
 
-  // ── WebSocket host is tracked once it delivers ────────────────────────────
+  // ── WebSocket: Binance.com streams only, tracked once they deliver ───────
   {
+    assert.ok(WS_HOSTS.length >= 2, "more than one Binance.com stream to rotate through");
+    assert.ok(!WS_HOSTS.some((host) => /binance\.us/.test(host)), "no Binance.US stream: a dropped socket must not move the feed to another exchange");
     const md = new MarketData({ fetchJson: async () => rows(300), webSocketImpl: FakeWebSocket });
     md._wanted = true;
-    md._wsIndex = WS_HOSTS.findIndex((host) => /binance\.us/.test(host));
-    assert.ok(md._wsIndex >= 0, "the list contains a Binance.US stream");
     md._openWs();
     assert.strictEqual(md.feedStatus().ws, null, "connecting is not delivering");
     md.ws.emit("open");
-    assert.ok(/binance\.us/.test(md.feedStatus().ws));
-    assert.strictEqual(md.feedStatus().degraded, true, "a Binance.US stream degrades the feed");
-    md._wsIndex = 0;
-    md._openWs();
-    md.ws.emit("open");
     assert.strictEqual(md.feedStatus().ws, WS_HOSTS[0]);
-    assert.strictEqual(md.feedStatus().degraded, false, "back on the Binance.com stream");
+    assert.strictEqual(md.feedStatus().degraded, false);
     md._wanted = false;
     md.stop();
   }
-
-  // ── engine: real money is refused on a degraded feed ──────────────────────
   {
-    const e = new Engine({ userDataDir: tmp(), settings: { mode: "auto", dryRun: false }, live: stubLive(), market: fakeMarket(DEGRADED) });
-    const refused = await e.start({ confirmLive: true });
-    assert.deepStrictEqual([refused.ok, refused.reason], [false, "feed_source_not_binance_com"]);
-    assert.strictEqual(e.running, false);
-    assert.strictEqual(e.status, "paused");
-    assert.ok(/feed_source_not_binance_com/.test(e.pauseReason));
-    assert.ok(e.journal.entries.some((row) => row.type === "start_refused" && row.reason === "feed_source_not_binance_com"));
-    assert.ok(e.journal.entries.some((row) => row.type === "data_health" && row.event === "feed_fallback_binance_us"));
-    assert.strictEqual(e.snapshot().feed.degraded, true, "the status carries the feed source");
+    // Regression: socket drops rotate through Binance.com hosts forever and never degrade the feed.
+    const md = new MarketData({ fetchJson: async () => rows(300), webSocketImpl: FakeWebSocket });
+    md._wanted = true;
+    const visited = new Set();
+    for (let i = 0; i < WS_HOSTS.length * 4; i += 1) {
+      md._openWs();
+      visited.add(md.ws.url.replace(/\/stream\?.*$/, ""));
+      md.ws.emit("open");
+      assert.strictEqual(md.feedStatus().degraded, false, `drop ${i}: still Binance.com`);
+      md.ws.emit("close");
+      assert.strictEqual(md.feedStatus().ws, null, "a closed stream is not reported as the source");
+      clearTimeout(md._reconnectTimer);
+      md._reconnectTimer = null;
+    }
+    assert.deepStrictEqual([...visited].sort(), [...WS_HOSTS].sort(), "every Binance.com stream gets tried");
+    assert.ok(md._wsIndex < WS_HOSTS.length, "the host index stays bounded");
+    md._wanted = false;
+    md.stop();
   }
   {
-    // a feed that degrades while real money is running never produces an order
-    const e = new Engine({ userDataDir: tmp(), settings: { mode: "auto", dryRun: false }, live: stubLive({ async marketBuy() { throw new Error("must not place an order"); } }), market: fakeMarket(HEALTHY) });
+    // A good connection resets the reconnect backoff.
+    const md = new MarketData({ fetchJson: async () => rows(300), webSocketImpl: FakeWebSocket });
+    md._wanted = true;
+    md._openWs();
+    for (let i = 0; i < 6; i += 1) { md._scheduleReconnect(); clearTimeout(md._reconnectTimer); md._reconnectTimer = null; }
+    assert.strictEqual(md._wsFailures, 6);
+    md._openWs();
+    md.ws.emit("open");
+    assert.strictEqual(md._wsFailures, 0);
+    md._wanted = false;
+    md.stop();
+  }
+  {
+    // A transient failure on both Binance.com REST hosts is retried before Binance.US.
+    let calls = 0;
+    const seen = [];
+    const fetchJson = async (url) => {
+      seen.push(url);
+      calls += 1;
+      if (calls <= 2) throw new Error("timeout");
+      return rows(300);
+    };
+    const md = new MarketData({ fetchJson, webSocketImpl: FakeWebSocket });
+    await md.loadHistory(300, { emitHistory: false });
+    assert.ok(!seen.some((u) => u.startsWith(US)), "Binance.US is not touched after one transient miss");
+    assert.strictEqual(md.feedStatus().degraded, false);
+    md.stop();
+  }
+
+  // ── engine: real money keeps trading on a degraded feed, with a warning ───
+  {
+    const e = new Engine({ userDataDir: tmp(), settings: { mode: "auto", dryRun: false }, live: stubLive(), market: fakeMarket(DEGRADED) });
+    const started = await e.start({ confirmLive: true });
+    assert.strictEqual(started.ok, true, "real-money Start is not refused on Binance.US candles");
+    assert.strictEqual(e.running, true);
+    assert.ok(!e.journal.entries.some((row) => row.type === "start_refused"));
+    assert.ok(e.journal.entries.some((row) => row.type === "data_health" && row.event === "feed_fallback_binance_us"), "the fallback is still recorded");
+    assert.strictEqual(e.snapshot().feed.degraded, true, "the status carries the feed source");
+    e.stop();
+  }
+  {
+    // a feed that degrades while real money is running does not pause the series
+    const e = new Engine({ userDataDir: tmp(), settings: { mode: "auto", dryRun: false }, live: stubLive(), market: fakeMarket(HEALTHY) });
     assert.strictEqual((await e.start({ confirmLive: true })).ok, true, "healthy feed starts");
     e.market.feedStatus = () => DEGRADED;
-    const out = await e._executeSignal({ signal: "UP", reason: "long" }, { openTs: 0, closeTs: interval - 1, open: 100, high: 101, low: 99, close: 100.5 });
-    assert.strictEqual(out, null);
-    assert.strictEqual(e.running, false, "paused");
-    assert.ok(/feed_source_not_binance_com/.test(e.pauseReason));
-    assert.ok(e.journal.entries.some((row) => row.type === "skip" && row.reason === "feed_source_not_binance_com" && row.signal === "UP"));
-    assert.ok(!e.journal.entries.some((row) => row.type === "order_sent"));
+    await e._executeSignal({ signal: "UP", reason: "long" }, { openTs: 0, closeTs: interval - 1, open: 100, high: 101, low: 99, close: 100.5 });
+    assert.ok(!/feed_source_not_binance_com/.test(e.pauseReason || ""), "no feed pause");
+    assert.ok(!e.journal.entries.some((row) => row.type === "skip" && row.reason === "feed_source_not_binance_com"));
+    assert.ok(e.journal.entries.some((row) => row.type === "data_health" && row.event === "signal_on_binance_us" && row.signal === "UP"), "the signal is marked as Binance.US-based");
+    e.stop();
   }
 
   // ── Paper and dry run keep running, with a warning ────────────────────────

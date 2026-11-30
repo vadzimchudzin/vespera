@@ -58,12 +58,17 @@ function wsUrl(host, symbol, timeframe) {
   return `${host}/stream?streams=${s}@kline_${tf}/${s}@aggTrade`;
 }
 
+// Binance.com streams only. A Binance.US stream used to sit in this rotation: one dropped Binance.com socket
+// moved the feed onto another exchange and kept it there, which refused real-money Start and paused a running
+// series with feed_source_not_binance_com. Without any Binance.com stream, closed candles still arrive from the
+// REST history every 15 seconds, so there is no reason to stream another exchange's candles.
 const WS_HOSTS = [
   "wss://data-stream.binance.vision",
   "wss://stream.binance.com:443",
-  "wss://stream.binance.us:9443",
   "wss://stream.binance.com:9443",
 ];
+// A transient timeout on both Binance.com REST hosts is retried once before the flagged Binance.US fallback.
+const BINANCE_COM_REST_PASSES = 2;
 
 function clampRefreshMs(value) {
   const n = Number(value);
@@ -86,6 +91,7 @@ class MarketData {
     this.ws = null;
     this._busy = false;
     this._wsIndex = 0;
+    this._wsFailures = 0;
     this._lastTickEmit = 0;
     this._wanted = false;
     this._reconnectTimer = null;
@@ -180,7 +186,12 @@ class MarketData {
     let raw;
     let lastErr;
     const cap = Math.min(1000, Math.max(1, limit));
-    for (const host of KLINE_HOSTS) {
+    const com = KLINE_HOSTS.filter((host) => !OTHER_EXCHANGE.test(host));
+    const other = KLINE_HOSTS.filter((host) => OTHER_EXCHANGE.test(host));
+    const order = [];
+    for (let pass = 0; pass < BINANCE_COM_REST_PASSES; pass += 1) order.push(...com);
+    order.push(...other);
+    for (const host of order) {
       let url = `${host}/api/v3/klines?symbol=${symbol}&interval=${timeframe}&limit=${cap}`;
       if (endTime) url += `&endTime=${endTime}`;
       try {
@@ -265,6 +276,7 @@ class MarketData {
         if (staleWs) {
           this._safeClose(this.ws);
           this.ws = null;
+          this.feed.ws = null;
           this._emitHealth("reconnecting", { reason: "stale" });
         }
         const prevTs = this.bars.length ? this.bars[this.bars.length - 1].openTs : null;
@@ -399,6 +411,7 @@ class MarketData {
       if (this._wsConnectTimer) clearTimeout(this._wsConnectTimer);
       this._wsConnectTimer = null;
       this._lastWsAt = Date.now();
+      this._wsFailures = 0;
       this.feed.ws = host;
       this._emitHealth("connected", { host });
     });
@@ -428,6 +441,7 @@ class MarketData {
         this._pingTimer = null;
       }
       if (this.ws === ws) this.ws = null;
+      if (this.feed.ws === host) this.feed.ws = null;
       this._emitHealth("reconnecting", { host, reason: "close" });
       this._scheduleReconnect();
     });
@@ -435,6 +449,7 @@ class MarketData {
       if (this._wsGeneration !== generation || this.ws !== ws) return;
       this._safeClose(ws);
       this.ws = null;
+      if (this.feed.ws === host) this.feed.ws = null;
       if (this._wsConnectTimer) {
         clearTimeout(this._wsConnectTimer);
         this._wsConnectTimer = null;
@@ -450,8 +465,10 @@ class MarketData {
 
   _scheduleReconnect() {
     if (!this._wanted || this._reconnectTimer) return;
-    this._wsIndex += 1;
-    const delay = Math.min(15_000, 800 * Math.pow(1.6, Math.min(this._wsIndex, 8)));
+    this._wsIndex = (this._wsIndex + 1) % WS_HOSTS.length;
+    this._wsFailures += 1;
+    // Backoff follows failures since the last good connection, not every reconnect since launch.
+    const delay = Math.min(15_000, 800 * Math.pow(1.6, Math.min(this._wsFailures, 8)));
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
       this._openWs();

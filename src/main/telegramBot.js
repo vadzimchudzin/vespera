@@ -563,7 +563,7 @@ class TelegramBot {
         config.confirmations.push({ id, userId, action: "live_start", expiresAt: this.now() + CONFIRMATION_TTL_MS,
           owner: owner.owner, ownerEpoch: owner.epoch, ownerActive: owner.active, fingerprint: this._riskFingerprint(state) });
       });
-      return this._reply(chatId, `Real-money start requested for ${state.strategyName || state.strategyId || "current strategy"} · base stake $${state.settings?.baseUsd ?? "?"} · max stake $${state.settings?.maxStakeUsd ?? "unlimited"}. Confirm within 60 seconds.`, [[{ text: "Confirm LIVE start", callback_data: `confirm:${id}` }]]);
+      return this._reply(chatId, `Real-money start requested for ${state.strategyName || state.strategyId || "current strategy"} · base stake $${state.settings?.baseUsd ?? "?"} · max stake $${Number(state.settings?.maxStakeUsd) > 0 ? state.settings.maxStakeUsd : "unlimited"}. Confirm within 60 seconds.`, [[{ text: "Confirm LIVE start", callback_data: `confirm:${id}` }]]);
     }
     return this._control(chatId, "paper_start");
   }
