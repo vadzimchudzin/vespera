@@ -2,6 +2,10 @@
 
 ## 0.31.5 — 2026-12-01
 
+### Changed
+
+- **Binance.US candles no longer block real-money trading.** If both Binance.com REST hosts are unreachable and history comes from Binance.US, Start is allowed and a running series keeps placing orders. The fallback is still shown in the header and journaled (`feed_fallback_binance_us` at Start, `signal_on_binance_us` for each real-money signal on such candles).
+
 ### Fixed
 
 - **Real-money Start was refused and a running series paused with `feed_source_not_binance_com` ("свечи идут не с Binance.com") although Binance.com data was reachable.** The candle stream rotated through a list of WebSocket hosts that included a Binance.US stream. Any dropped Binance.com socket (a stale connection, a network blip, a 451 from `stream.binance.com` on a server outside Binance.com's regions) moved the rotation to Binance.US, and once that socket connected the feed stayed there with no way back. The feed then reported itself as degraded: Start on real money was refused, and the next signal of a running series paused trading with "no real order was placed". The stream now rotates through Binance.com hosts only; closed candles still come from the Binance.com REST history every 15 seconds if no stream is up, so another exchange's candles are never streamed. A closed or stale stream is no longer reported as the current source.

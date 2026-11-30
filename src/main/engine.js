@@ -850,15 +850,8 @@ class Engine {
     if (this._feedDegraded()) {
       const feed = this._feedStatus();
       this.journal.write({ type: "data_health", event: "feed_fallback_binance_us", rest: feed.rest, ws: feed.ws });
+      // Warn only: the owner decided real money keeps trading on the Binance.US fallback (2026-12-01).
       this.emit("log", { level: "warn", message: "feed_fallback_binance_us: candles come from Binance.US, a different exchange than Binance.com; signals can differ from the customer's chart" });
-      if (this.isLiveMoney()) {
-        this.running = false;
-        this.status = "paused";
-        this.pauseReason = "feed_source_not_binance_com: candles come from Binance.US; restore access to api.binance.com or data-api.binance.vision";
-        this.journal.write({ type: "start_refused", reason: "feed_source_not_binance_com" });
-        this.emit("status", this.status);
-        return { ok: false, reason: "feed_source_not_binance_com" };
-      }
     }
     const last = this.market.bars[this.market.bars.length - 1];
     if (last && this.openBet()) {
@@ -2077,10 +2070,10 @@ class Engine {
       return null;
     }
     if (this.mode === "auto" && !this.isDryRun() && this._feedDegraded()) {
-      // The feed switched to Binance.US while running: never place a real order on another exchange's candles.
-      this.journal.write({ type: "skip", reason: "feed_source_not_binance_com", signal: ev.signal, openTs: bar.openTs });
-      this.pause("feed_source_not_binance_com: candles switched to Binance.US; no real order was placed");
-      return null;
+      // Trade on, but record that this signal came from Binance.US candles.
+      const feed = this._feedStatus();
+      this.journal.write({ type: "data_health", event: "signal_on_binance_us", signal: ev.signal, openTs: bar.openTs, rest: feed?.rest || null, ws: feed?.ws || null });
+      this.emit("log", { level: "warn", message: "signal_on_binance_us: this signal comes from Binance.US candles; trading continues" });
     }
     const interval = INTERVAL_MS[this.settings.timeframe || "15m"] || 900_000;
     const sClose = bar.closeTs || bar.openTs + interval - 1;

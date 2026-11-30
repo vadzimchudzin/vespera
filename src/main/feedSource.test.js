@@ -2,7 +2,7 @@
 
 /**
  * Candle source: Binance.com first, the official market-data mirror second, Binance.US only as a flagged
- * last resort. A degraded feed refuses real-money Start and never places a real order.
+ * last resort. A degraded feed is flagged and journaled; trading continues (owner decision 2026-12-01).
  */
 
 const assert = require("assert");
@@ -165,29 +165,27 @@ const HEALTHY = { rest: COM, ws: "wss://data-stream.binance.vision", degraded: f
     md.stop();
   }
 
-  // ── engine: real money is refused on a degraded feed ──────────────────────
+  // ── engine: real money keeps trading on a degraded feed, with a warning ───
   {
     const e = new Engine({ userDataDir: tmp(), settings: { mode: "auto", dryRun: false }, live: stubLive(), market: fakeMarket(DEGRADED) });
-    const refused = await e.start({ confirmLive: true });
-    assert.deepStrictEqual([refused.ok, refused.reason], [false, "feed_source_not_binance_com"]);
-    assert.strictEqual(e.running, false);
-    assert.strictEqual(e.status, "paused");
-    assert.ok(/feed_source_not_binance_com/.test(e.pauseReason));
-    assert.ok(e.journal.entries.some((row) => row.type === "start_refused" && row.reason === "feed_source_not_binance_com"));
-    assert.ok(e.journal.entries.some((row) => row.type === "data_health" && row.event === "feed_fallback_binance_us"));
+    const started = await e.start({ confirmLive: true });
+    assert.strictEqual(started.ok, true, "real-money Start is not refused on Binance.US candles");
+    assert.strictEqual(e.running, true);
+    assert.ok(!e.journal.entries.some((row) => row.type === "start_refused"));
+    assert.ok(e.journal.entries.some((row) => row.type === "data_health" && row.event === "feed_fallback_binance_us"), "the fallback is still recorded");
     assert.strictEqual(e.snapshot().feed.degraded, true, "the status carries the feed source");
+    e.stop();
   }
   {
-    // a feed that degrades while real money is running never produces an order
-    const e = new Engine({ userDataDir: tmp(), settings: { mode: "auto", dryRun: false }, live: stubLive({ async marketBuy() { throw new Error("must not place an order"); } }), market: fakeMarket(HEALTHY) });
+    // a feed that degrades while real money is running does not pause the series
+    const e = new Engine({ userDataDir: tmp(), settings: { mode: "auto", dryRun: false }, live: stubLive(), market: fakeMarket(HEALTHY) });
     assert.strictEqual((await e.start({ confirmLive: true })).ok, true, "healthy feed starts");
     e.market.feedStatus = () => DEGRADED;
-    const out = await e._executeSignal({ signal: "UP", reason: "long" }, { openTs: 0, closeTs: interval - 1, open: 100, high: 101, low: 99, close: 100.5 });
-    assert.strictEqual(out, null);
-    assert.strictEqual(e.running, false, "paused");
-    assert.ok(/feed_source_not_binance_com/.test(e.pauseReason));
-    assert.ok(e.journal.entries.some((row) => row.type === "skip" && row.reason === "feed_source_not_binance_com" && row.signal === "UP"));
-    assert.ok(!e.journal.entries.some((row) => row.type === "order_sent"));
+    await e._executeSignal({ signal: "UP", reason: "long" }, { openTs: 0, closeTs: interval - 1, open: 100, high: 101, low: 99, close: 100.5 });
+    assert.ok(!/feed_source_not_binance_com/.test(e.pauseReason || ""), "no feed pause");
+    assert.ok(!e.journal.entries.some((row) => row.type === "skip" && row.reason === "feed_source_not_binance_com"));
+    assert.ok(e.journal.entries.some((row) => row.type === "data_health" && row.event === "signal_on_binance_us" && row.signal === "UP"), "the signal is marked as Binance.US-based");
+    e.stop();
   }
 
   // ── Paper and dry run keep running, with a warning ────────────────────────
