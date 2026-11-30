@@ -101,23 +101,67 @@ const HEALTHY = { rest: COM, ws: "wss://data-stream.binance.vision", degraded: f
     md.stop();
   }
 
-  // ── WebSocket host is tracked once it delivers ────────────────────────────
+  // ── WebSocket: Binance.com streams only, tracked once they deliver ───────
   {
+    assert.ok(WS_HOSTS.length >= 2, "more than one Binance.com stream to rotate through");
+    assert.ok(!WS_HOSTS.some((host) => /binance\.us/.test(host)), "no Binance.US stream: a dropped socket must not move the feed to another exchange");
     const md = new MarketData({ fetchJson: async () => rows(300), webSocketImpl: FakeWebSocket });
     md._wanted = true;
-    md._wsIndex = WS_HOSTS.findIndex((host) => /binance\.us/.test(host));
-    assert.ok(md._wsIndex >= 0, "the list contains a Binance.US stream");
     md._openWs();
     assert.strictEqual(md.feedStatus().ws, null, "connecting is not delivering");
     md.ws.emit("open");
-    assert.ok(/binance\.us/.test(md.feedStatus().ws));
-    assert.strictEqual(md.feedStatus().degraded, true, "a Binance.US stream degrades the feed");
-    md._wsIndex = 0;
+    assert.strictEqual(md.feedStatus().ws, WS_HOSTS[0]);
+    assert.strictEqual(md.feedStatus().degraded, false);
+    md._wanted = false;
+    md.stop();
+  }
+  {
+    // Regression: socket drops rotate through Binance.com hosts forever and never degrade the feed.
+    const md = new MarketData({ fetchJson: async () => rows(300), webSocketImpl: FakeWebSocket });
+    md._wanted = true;
+    const visited = new Set();
+    for (let i = 0; i < WS_HOSTS.length * 4; i += 1) {
+      md._openWs();
+      visited.add(md.ws.url.replace(/\/stream\?.*$/, ""));
+      md.ws.emit("open");
+      assert.strictEqual(md.feedStatus().degraded, false, `drop ${i}: still Binance.com`);
+      md.ws.emit("close");
+      assert.strictEqual(md.feedStatus().ws, null, "a closed stream is not reported as the source");
+      clearTimeout(md._reconnectTimer);
+      md._reconnectTimer = null;
+    }
+    assert.deepStrictEqual([...visited].sort(), [...WS_HOSTS].sort(), "every Binance.com stream gets tried");
+    assert.ok(md._wsIndex < WS_HOSTS.length, "the host index stays bounded");
+    md._wanted = false;
+    md.stop();
+  }
+  {
+    // A good connection resets the reconnect backoff.
+    const md = new MarketData({ fetchJson: async () => rows(300), webSocketImpl: FakeWebSocket });
+    md._wanted = true;
+    md._openWs();
+    for (let i = 0; i < 6; i += 1) { md._scheduleReconnect(); clearTimeout(md._reconnectTimer); md._reconnectTimer = null; }
+    assert.strictEqual(md._wsFailures, 6);
     md._openWs();
     md.ws.emit("open");
-    assert.strictEqual(md.feedStatus().ws, WS_HOSTS[0]);
-    assert.strictEqual(md.feedStatus().degraded, false, "back on the Binance.com stream");
+    assert.strictEqual(md._wsFailures, 0);
     md._wanted = false;
+    md.stop();
+  }
+  {
+    // A transient failure on both Binance.com REST hosts is retried before Binance.US.
+    let calls = 0;
+    const seen = [];
+    const fetchJson = async (url) => {
+      seen.push(url);
+      calls += 1;
+      if (calls <= 2) throw new Error("timeout");
+      return rows(300);
+    };
+    const md = new MarketData({ fetchJson, webSocketImpl: FakeWebSocket });
+    await md.loadHistory(300, { emitHistory: false });
+    assert.ok(!seen.some((u) => u.startsWith(US)), "Binance.US is not touched after one transient miss");
+    assert.strictEqual(md.feedStatus().degraded, false);
     md.stop();
   }
 
