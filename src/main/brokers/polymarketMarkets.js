@@ -1,13 +1,9 @@
 "use strict";
 
-/**
- * Short and four-hour crypto Up/Down slugs are UTC-floored:
- *   {asset}-updown-{tf}-{unixStart}
- * Example: btc-updown-15m-1789677000
- *
- * Chart still uses Binance BTCUSDT. This module only maps
- * symbol + timeframe + candle open → the matching CLOB round.
- */
+// Epoch slugs use the venue round start, not necessarily the UTC chart bucket.
+const NY_HOUR = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York", hour: "numeric", hourCycle: "h23",
+});
 
 const TF_SECONDS = {
   "1m": 60,
@@ -33,8 +29,8 @@ function intervalSec(timeframe) {
 }
 
 /**
- * Only verified asset/timeframe mappings are selectable. Hourly markets use
- * ET labels; their actual UTC start/end is checked before accepting the round.
+ * Only verified asset/timeframe mappings are selectable. The actual UTC
+ * start/end and settlement contract are checked before accepting long rounds.
  */
 const SUPPORTED_TF = ["5m", "15m", "1h", "4h"];
 const LONG_ROUND_ASSETS = new Set(["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"]);
@@ -78,15 +74,32 @@ function floorStartUnix(tsMs, timeframe) {
   return unix - (unix % sec);
 }
 
+function legacyHourlySlug(symbol, start) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric", month: "long", day: "numeric", hour: "numeric", hour12: true }).formatToParts(new Date(start * 1000)).filter((part) => part.type !== "literal").map((part) => [part.type, part.value.toLowerCase()]));
+  return `${HOURLY_NAMES[String(symbol).toUpperCase()]}-up-or-down-${parts.month}-${parts.day}-${parts.year}-${parts.hour}${parts.dayPeriod}-et`;
+}
+
+function lookupCandidates(symbol, timeframe, tsMs) {
+  const asset = assetFromSymbol(symbol);
+  const epoch = (start) => ({ slug: `${asset}-updown-${timeframe}-${start}`, start });
+  const utc = floorStartUnix(tsMs, timeframe);
+  if (timeframe === "1h") return [epoch(utc), { slug: legacyHourlySlug(symbol, utc), start: utc, legacyHourly: true }];
+  if (timeframe !== "4h") return [epoch(utc)];
+
+  // Walk actual UTC hours so repeated/skipped ET clock labels never alias a
+  // round. Only consider an ET boundary within the most recent four hours.
+  const hour = floorStartUnix(tsMs, "1h");
+  for (let start = hour; start > hour - TF_SECONDS["4h"]; start -= TF_SECONDS["1h"]) {
+    if (Number(NY_HOUR.format(new Date(start * 1000))) % 4 === 0) {
+      return start === utc ? [epoch(start)] : [epoch(start), epoch(utc)];
+    }
+  }
+  return [epoch(utc)];
+}
+
 function updownSlug(symbol, timeframe, tsMs) {
   if (!isSupportedMarket(symbol, timeframe)) return null;
-  const tf = String(timeframe);
-  const start = floorStartUnix(tsMs, tf);
-  if (tf === "1h") {
-    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric", month: "long", day: "numeric", hour: "numeric", hour12: true }).formatToParts(new Date(start * 1000)).filter((part) => part.type !== "literal").map((part) => [part.type, part.value.toLowerCase()]));
-    return `${HOURLY_NAMES[String(symbol).toUpperCase()]}-up-or-down-${parts.month}-${parts.day}-${parts.year}-${parts.hour}${parts.dayPeriod}-et`;
-  }
-  return `${assetFromSymbol(symbol)}-updown-${tf}-${start}`;
+  return lookupCandidates(symbol, timeframe, tsMs)[0].slug;
 }
 
 function parseList(value) {
@@ -102,9 +115,13 @@ function parseList(value) {
   return [];
 }
 
+function tradingIds(market) {
+  return parseList(market?.version === "v2" ? market.positionIds : market?.clobTokenIds).map(String);
+}
+
 function mapTokens(market) {
   const outcomes = parseList(market && market.outcomes).map((o) => String(o).toLowerCase());
-  const ids = parseList(market && market.clobTokenIds).map(String);
+  const ids = tradingIds(market);
   const tokens = { UP: null, DOWN: null };
   for (let i = 0; i < Math.min(outcomes.length, ids.length); i += 1) {
     const name = outcomes[i];
@@ -125,6 +142,13 @@ function pickMarket(event) {
 function normalizeRound(event, slug) {
   const market = pickMarket(event);
   if (!market) return null;
+  if (!["v1", "v2"].includes(market.version)) return null;
+  const rawIds = market.version === "v2" ? market.positionIds : parseList(market.clobTokenIds);
+  if (!Array.isArray(rawIds) || rawIds.length !== 2 || new Set(rawIds).size !== 2 ||
+      rawIds.some(id => typeof id !== "string" || !/^[1-9]\d*$/.test(id) || BigInt(id) >= (1n << 256n))) return null;
+  const ids = rawIds;
+  const labels = parseList(market.outcomes).map(label => String(label).toLowerCase());
+  if (labels.length !== 2 || !labels.includes("up") || !labels.includes("down")) return null;
   const tokens = mapTokens(market);
   const active = market.active !== false && event.active !== false;
   const closed = Boolean(market.closed || event.closed);
@@ -138,7 +162,8 @@ function normalizeRound(event, slug) {
     resolutionSource: market.resolutionSource || event.resolutionSource || null,
     description: market.description || event.description || "",
     tokenOutcomes: parseList(market.outcomes),
-    tokenIds: parseList(market.clobTokenIds),
+    tokenIds: ids,
+    exchangeVersion: market.version === "v2" ? 3 : 2,
     roundStart: market.eventStartTime || event.eventStartTime || null,
     tokens,
     active,
@@ -149,7 +174,7 @@ function normalizeRound(event, slug) {
   };
 }
 
-async function resolveUpDown(client, { symbol, timeframe, tsMs } = {}) {
+async function resolveUpDown(client, { symbol, timeframe, tsMs, requireRoundStart = false } = {}) {
   if (!isSupportedTimeframe(timeframe)) {
     return {
       ok: false,
@@ -169,8 +194,19 @@ async function resolveUpDown(client, { symbol, timeframe, tsMs } = {}) {
     };
   }
   if (!isSupportedMarket(symbol, timeframe)) return { ok: false, slug: null, reason: "timeframe_unsupported", supported: getSupportedTimeframes(symbol) };
-  const slug = updownSlug(symbol, timeframe, tsMs == null ? Date.now() : tsMs);
-  const res = await client.eventBySlug(slug);
+  const at = tsMs == null ? Date.now() : tsMs;
+  if (["1h", "4h"].includes(timeframe) && (!Number.isFinite(Number(at)) || Number(at) <= 0)) {
+    return { ok: false, slug: null, reason: "market_time_invalid" };
+  }
+  const candidates = lookupCandidates(symbol, timeframe, at);
+  let candidate, res;
+  // Try a legacy identity only after an explicit 404. A network failure or
+  // invalid contract must not send the caller to a different round.
+  for (candidate of candidates) {
+    res = await client.eventBySlug(candidate.slug);
+    if (res.ok || res.status !== 404) break;
+  }
+  const { slug, start, legacyHourly } = candidate;
   if (!res.ok || !res.json) {
     return {
       ok: false,
@@ -181,20 +217,27 @@ async function resolveUpDown(client, { symbol, timeframe, tsMs } = {}) {
   }
   const round = normalizeRound(res.json, slug);
   if (!round || !round.tokens.UP || !round.tokens.DOWN) {
-    return { ok: false, slug, reason: "tokens_missing", latencyMs: res.latencyMs };
+    return { ok: false, slug, reason: ["1h", "4h"].includes(timeframe) ? "market_contract_mismatch" : "tokens_missing", latencyMs: res.latencyMs };
   }
   if (["1h", "4h"].includes(timeframe)) {
-    const expectedStart = floorStartUnix(tsMs == null ? Date.now() : tsMs, timeframe) * 1000;
+    const expectedStart = start * 1000;
     const expectedEnd = expectedStart + intervalSec(timeframe) * 1000;
     const labels = round.tokenOutcomes.map((value) => String(value).toLowerCase());
     const source = String(round.resolutionSource || "");
     const asset = assetFromSymbol(symbol);
-    const correctSource = timeframe === "1h" ? source === `https://www.binance.com/en/trade/${String(symbol).replace("USDT", "_USDT")}` : source === `https://data.chain.link/streams/${asset}-usd-twap-60s-streams`;
-    if (pickMarket(res.json)?.slug !== slug || Date.parse(round.roundStart) !== expectedStart || Date.parse(round.endDate) !== expectedEnd ||
+    const correctSource = legacyHourly ? source === `https://www.binance.com/en/trade/${String(symbol).toUpperCase().replace("USDT", "_USDT")}` : source === `https://data.chain.link/streams/${asset}-usd-twap-60s-streams`;
+    const market = pickMarket(res.json);
+    const consistent = (value, expected) => value == null || Date.parse(value) === expected;
+    if ((res.json.slug != null && res.json.slug !== slug) || market?.slug !== slug ||
+        Date.parse(round.roundStart) !== expectedStart || Date.parse(round.endDate) !== expectedEnd ||
+        !consistent(res.json.startTime, expectedStart) || !consistent(market.endDate, expectedEnd) ||
         round.tokenIds.length !== 2 || new Set(round.tokenIds.map(String)).size !== 2 || round.tokenIds.some((id) => !/^\d+$/.test(String(id))) ||
         labels.length !== 2 || !labels.includes("up") || !labels.includes("down") || !correctSource || !/greater than or equal/i.test(round.description)) {
       return { ok: false, slug, reason: "market_contract_mismatch" };
     }
+  }
+  if (requireRoundStart && ["1h", "4h"].includes(timeframe) && Number(at) !== start * 1000) {
+    return { ok: false, slug, reason: "market_round_start_mismatch" };
   }
   return { ok: true, slug, round, latencyMs: res.latencyMs };
 }

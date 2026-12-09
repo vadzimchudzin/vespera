@@ -1,6 +1,6 @@
 {
-  "version": "0.25.1",
-  "reason": "Security update; stage verified installers in a draft release to avoid exhausted Actions artifact quota",
-  "baselineCommit": "11129fc354d60d67109424361919937941538c7d",
-  "attempt": 2
+  "version": "0.31.6",
+  "reason": "Exchange V3 signing and ladder reliability fixes",
+  "baselineCommit": "ba4c9bd289419f374f2d7bbeec21510fd154cd97",
+  "attempt": 1
 }

@@ -7,7 +7,9 @@ const { planSell } = require("./sellPlan");
 const fail = (reason, ambiguous = false) => ({ ok: false, reason, ambiguous });
 async function submitSell(adapter, { tokenId, shares, onPrepared, isActive = () => true } = {}) {
   if (!adapter.hasL2() || !adapter.hasPrivateKey() || typeof onPrepared !== "function") return fail("sale_not_ready");
-  let book, schedule;
+  const identity = adapter.walletSigningCheck?.();
+  if (identity && !identity.ok) return fail(identity.reason);
+  let book, schedule, exchangeVersion;
   try {
     const r = await adapter.client.getOrderBook(tokenId);
     if (!r?.ok || !r.json) return fail("sale_book_unavailable");
@@ -15,6 +17,16 @@ async function submitSell(adapter, { tokenId, shares, onPrepared, isActive = () 
     if (!book.market || typeof adapter.client.clobMarketInfo !== "function") return fail("sale_fee_unavailable");
     const info = await adapter.client.clobMarketInfo(book.market);
     if (!info?.ok || !info.json) return fail("sale_fee_unavailable");
+    const version = info.json.v;
+    if (!["v1", "v2"].includes(version) || info.json.c !== book.market ||
+        !Array.isArray(info.json.t) || !info.json.t.some(outcome => outcome.t === String(tokenId)))
+      return fail("sale_market_metadata");
+    exchangeVersion = version === "v2" ? 3 : 2;
+    if (exchangeVersion === 3) {
+      adapter._syncClientIdentity();
+      const approval = await adapter.positionApproval(tokenId);
+      if (approval !== "set") return fail(`sale_position_approval_${approval}`);
+    }
     // An absent field is not proof that the venue charges no fee.
     if (!Object.prototype.hasOwnProperty.call(info.json, "fd")) return fail("sale_fee_unavailable");
     const fd = info.json.fd;
@@ -33,8 +45,9 @@ async function submitSell(adapter, { tokenId, shares, onPrepared, isActive = () 
     const order = buildOrder({ tokenId, makerAmount: plan.sharesMicro, takerAmount: plan.minimumProceedsMicro,
       maker: adapter.walletAddress, signer: walletType === "DEPOSIT_WALLET" ? adapter.walletAddress : adapter.signerAddress() || adapter.walletAddress,
       side: 1, signatureType: signatureTypeFor(walletType) });
-    signed = await signOrder(order, adapter.privateKey, { negRisk: plan.negRisk });
-    evidence = { orderId: orderHash(order, { negRisk: plan.negRisk }), maker: order.maker, tokenId: String(tokenId),
+    const signingRoute = { negRisk: plan.negRisk, exchangeVersion };
+    signed = await signOrder(order, adapter.privateKey, signingRoute);
+    evidence = { orderId: orderHash(order, signingRoute), maker: order.maker, tokenId: String(tokenId),
       shares: Number(plan.sharesMicro) / 1e6, limitPrice: Number(plan.limitPriceMicro) / 1e6, ...schedule };
     if (!isActive()) return fail("sale_cancelled");
     await onPrepared(evidence);

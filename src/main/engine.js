@@ -294,11 +294,20 @@ class Engine {
     if (generation !== this._executionGeneration) return { ok: false, reason: "execution_changed" };
     const clientOrderId = `test-${Date.now()}-${wanted}`;
     const setup = this.setupAttribution();
-    const interval = INTERVAL_MS[this.settings.timeframe || "15m"] || 900_000;
-    const roundCloseTs = (Math.floor(Date.now() / interval) + 1) * interval - 1;
+    const timeframe = this.settings.timeframe || "15m";
+    const interval = INTERVAL_MS[timeframe] || 900_000;
+    const now = Date.now();
+    const longRound = timeframe === "1h" || timeframe === "4h";
+    // Unlike a strategy candle, Test Order prices the venue round containing
+    // now. Pin the exact quoted interval when sizing and recording that order.
+    const roundOpenTs = longRound ? Date.parse(quote.roundStart) : now;
+    const roundCloseTs = longRound ? Date.parse(quote.endDate) - 1 : (Math.floor(now / interval) + 1) * interval - 1;
+    if (longRound && !(roundOpenTs <= now && now <= roundCloseTs)) {
+      return { ok: false, reason: "market_round_start_mismatch" };
+    }
     let accepted = false;
     try {
-      const round = { openTs: Date.now(), closeTs: roundCloseTs };
+      const round = { openTs: roundOpenTs, closeTs: roundCloseTs };
       if (!dryRun) this.journal.beginOrder({
         mode: "auto", dryRun: false, clientOrderId, side: wanted, sizeUsd,
         round, roundOpenTs: round.openTs, roundCloseTs, strike: quote.strike ?? null,
@@ -363,7 +372,7 @@ class Engine {
     // guesses. Wait for the new book instead of sending an order into nothing.
     for (let attempt = 1; attempt <= QUOTE_ATTEMPTS; attempt += 1) {
       try {
-        quote = await this.live.getQuote({ side, tsMs });
+        quote = await this.live.getQuote({ side, tsMs, requireRoundStart: Boolean(round && round.openTs) });
       } catch (err) {
         this.emit("log", { level: "warn", message: `quote_error: ${String(err.message || err)}` });
         quote = null;
@@ -429,6 +438,11 @@ class Engine {
   _restorePaper() {
     const entries = this.journal.restoreEntries;
     const isLive = (e) => e.mode === "auto";
+    const reset = entries.findLast((e) => e.type === "paper_reset" && e.balance != null);
+    if (reset) {
+      this.paper.startingBalance = Decimal(reset.balance);
+      this.settings.paperBalance = this.paper.startingBalance.toFixed(2);
+    }
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const e = entries[i];
       if (e.type === "paper_reset") {
@@ -1051,10 +1065,11 @@ class Engine {
     }
     baseUsd = accepted.baseUsd;
     const resetRisk = this.risk.halted || resetSeries;
+    const nextBase = Decimal(baseUsd).toFixed(2);
+    this._writeReplayCheckpoint({ type: "lot_confirmed", baseUsd: nextBase, resetRisk });
     if (resetSeries) this.risk.reset();
     this.risk.confirmLot(baseUsd);
-    this.settings.baseUsd = Decimal(baseUsd).toFixed(2);
-    this.journal.write({ type: "lot_confirmed", baseUsd: this.settings.baseUsd, resetRisk });
+    this.settings.baseUsd = nextBase;
     if (this.running) {
       this.status = this.paper.openBet ? "waiting_settlement" : "watching";
       this._ensureMarket();
@@ -1067,11 +1082,11 @@ class Engine {
       this.emit("log", { level: "warn", message: "reset_blocked_open_bet" });
       return this.snapshot();
     }
-    const start = startingBalance || this.settings.paperBalance || "1000.00";
+    const start = startingBalance ?? this.paper.startingBalance;
+    this._writeReplayCheckpoint({ type: "paper_reset", balance: Decimal(start).toFixed(2) });
     this.paper.reset(start);
+    this.settings.paperBalance = this.paper.startingBalance.toFixed(2);
     this.risk.reset();
-    this.risk.lotConfirmed = true;
-    this.journal.write({ type: "paper_reset", balance: this.paper.balance.toFixed(2) });
     this.emit("balance", { ok: true, value: this.paper.balance.toFixed(2), source: "paper" });
     return this.snapshot();
   }
@@ -1154,15 +1169,19 @@ class Engine {
     );
 
     // 4. wallet type
+    let walletTypeOk = false;
     if (keyOk && walletOk) {
       const detected = this.live.detectedWalletType();
       const used = this.live.resolvedWalletType();
-      add({ id: "walletType", status: used === detected ? "ok" : "warn", used, detected });
+      const identity = this.live.walletSigningCheck?.();
+      walletTypeOk = add({ id: "walletType", status: identity?.ok === false ? "fail" : identity?.verified === false || used !== detected ? "warn" : "ok", used, detected,
+        ...(identity?.reason ? { reason: identity.reason } : identity?.verified === false ? { reason: "deposit_wallet_authorization_unverified" } : {}),
+      });
     } else skip("walletType");
 
     // 5. CLOB keys: derive unless the user typed their own
     let l2Ok = false;
-    if (netOk && keyOk && walletOk) {
+    if (netOk && keyOk && walletOk && walletTypeOk) {
       if (!manualKeys && typeof this.live.deriveCredentials === "function") {
         const res = await this.live.deriveCredentials();
         if (res.ok) {
@@ -1222,10 +1241,16 @@ class Engine {
         minStake,
       });
       // 8. exchange allowance
+      const positionMarket = quote?.exchangeVersion === 3;
+      const allowance = positionMarket
+        ? acct.positionAllowanceMicro != null && BigInt(acct.positionAllowanceMicro) < BigInt(Math.ceil(firstNeed * 1e6))
+          ? "insufficient" : acct.positionExchange
+        : quote?.negRisk ? acct.negRiskExchange : acct.exchange;
       add({
         id: "allowance",
-        status: acct.exchange === "set" ? "ok" : acct.exchange === "zero" ? "fail" : "warn",
-        state: acct.exchange || "unknown",
+        status: allowance === "set" ? "ok" : allowance === "zero" || positionMarket ? "fail" : "warn",
+        state: allowance || "unknown",
+        ...(positionMarket ? { exchangeVersion: 3 } : {}),
       });
     } else {
       skip("balance");
@@ -1508,21 +1533,23 @@ class Engine {
           : size * (Number(bet.payout) > 1 ? Number(bet.payout) : 2);
     // taker fee is charged in USDC at match time, so it is lost on either outcome
     const fee = Number(bet.feeUsd) > 0 ? Number(bet.feeUsd) : 0;
-    const pnl = Decimal((won ? shares - size : -size) - fee);
+    const net = (won ? shares - size : -size) - fee;
+    const pnl = Decimal(net);
     const settled = {
       ...bet,
       mode: "auto",
-      status: won ? "win" : "loss",
+      status: net >= -1e-9 ? "win" : "loss",
       outcome,
       settleClose: close,
       settledAt: Date.now(),
       holdMs: Date.now() - bet.placedAt,
       pnl: pnl.toFixed(2),
     };
+    try { this._writeSimulatedSettlement(settled); }
+    catch (err) { return this._pauseForSettlementWrite(err); }
     this.liveBet = null;
-    if (won) this.risk.onWin();
+    if (settled.status === "win") this.risk.onWin();
     else this.risk.onLoss(-Number(settled.pnl));
-    this.journal.write({ type: "settled", ...settled });
     this._markResult(settled);
     this.status = this.risk.halted ? "halt" : this.running ? "watching" : "stopped";
     this.emit("settled", settled);
@@ -1663,12 +1690,15 @@ class Engine {
       const fee = Number(bet.feeUsd) > 0 ? Number(bet.feeUsd) : 0;
       const proceeds = Number(bet.saleProceedsUsd) || 0;
       const sellFee = Number(bet.saleFeeUsd) || 0;
-      const pnl = Decimal((won ? shares : 0) + proceeds - size - fee - sellFee);
+      const net = (won ? shares : 0) + proceeds - size - fee - sellFee;
+      const pnl = Decimal(net);
       const row = {
         ...bet,
         feeUsd: (fee + sellFee).toFixed(6),
         mode: "auto",
-        status: won ? "win" : "loss",
+        // The winner determines the payout for remaining shares, not the
+        // profitability of the full position including confirmed sales.
+        status: net >= -1e-9 ? "win" : "loss",
         outcome,
         provisionalOutcome: pending.provisionalOutcome,
         barClose: pending.bar && pending.bar.close,
@@ -1743,6 +1773,31 @@ class Engine {
     this.emit("status", this.status);
   }
 
+  _writeReplayCheckpoint(row) {
+    // The audit append can fail after the replay checkpoint is already durable.
+    const prior = this.journal.restoreEntries;
+    try { this.journal.write(row); }
+    catch (err) {
+      const next = this.journal.restoreEntries;
+      if (next === prior || !Object.entries(row).every(([key, value]) => next.at(-1)?.[key] === value)) throw err;
+    }
+  }
+
+  _writeSimulatedSettlement(settled) {
+    this._writeReplayCheckpoint({ type: "settled", ...settled });
+  }
+
+  _pauseForSettlementWrite(err) {
+    this.running = false;
+    this._executionGeneration += 1;
+    this._stopHealth();
+    this.status = "paused";
+    this.pauseReason = "settlement_checkpoint_failed: position remains open";
+    this.emit("log", { level: "error", message: `${this.pauseReason}: ${String(err.message || err)}` });
+    this.emit("status", this.status);
+    return null;
+  }
+
   _settleIfOpen(bar) {
     const bet = this.openBet();
     if (bet && bet.roundCloseTs && bar.closeTs > bet.roundCloseTs) {
@@ -1755,11 +1810,12 @@ class Engine {
     }
     if (this.mode === "auto") return this._settleLive(bar);
     if (!this.paper.openBet) return null;
-    const settled = this.paper.settle(bar);
+    let settled;
+    try { settled = this.paper.settle(bar, (row) => this._writeSimulatedSettlement(row)); }
+    catch (err) { return this._pauseForSettlementWrite(err); }
     if (!settled) return null;
     if (settled.status === "win") this.risk.onWin();
     else this.risk.onLoss(-Number(settled.pnl));
-    this.journal.write({ type: "settled", ...settled });
     this._markResult(settled);
     this.status = this.risk.halted ? "halt" : this.running ? "watching" : "stopped";
     this.emit("settled", settled);
@@ -1876,6 +1932,9 @@ class Engine {
   async inspectPendingOrder() {
     const pending = this.journal.pendingOrder();
     if (!pending) return { ok: false, reason: "no_pending_order" };
+    const savedZero = this.journal.restoreEntries.find(row => row.type === "order_reconciled_unfilled" && row.clientOrderId === pending.clientOrderId &&
+      row.orderId === (pending.prepared || pending.evidence)?.orderId);
+    if (savedZero) return { ok: true, kind: "canceled_unfilled", evidence: savedZero.resolutionEvidence };
     if (typeof this.live.inspectOrder !== "function") return { ok: false, reason: "unsupported_inspection" };
     try {
       return await this.live.inspectOrder(pending);
@@ -1884,18 +1943,60 @@ class Engine {
     }
   }
 
-  async resolvePendingOrder({ clientOrderId, orderId, confirm = false } = {}) {
+  _finishUnfilledOrder(pending, orderId, inspected) {
+    const clientOrderId = pending.clientOrderId;
+    const e = inspected?.evidence;
+    const prepared = pending.prepared || pending.evidence;
+    if (!prepared || !/^0x[a-f0-9]{64}$/i.test(orderId) || prepared.orderId !== orderId || e?.orderId !== orderId ||
+        !e.maker || e.maker !== prepared.maker || !e.tokenId || e.tokenId !== prepared.tokenId ||
+        !["CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED"].includes(e.status) || e.matched !== 0 ||
+        !Array.isArray(e.tradeIds) || e.tradeIds.length || Number(pending.observedMatched || 0) > 0 || this.openBet()) {
+      return { ok: false, reason: "invalid_zero_fill_evidence" };
+    }
+    if (this.journal.restoreEntries.some(row => ["order_sent", "test_order"].includes(row.type) && row.clientOrderId === clientOrderId)) {
+      return { ok: false, reason: "conflicting_fill_evidence" };
+    }
+    const find = () => this.journal.restoreEntries.find(row => row.type === "order_reconciled_unfilled" && row.clientOrderId === clientOrderId && row.orderId === orderId);
+    let recorded = find();
+    if (!recorded) {
+      try { recorded = this.journal.write({ type: "order_reconciled_unfilled", clientOrderId, orderId, resolutionEvidence: e }); }
+      catch { recorded = find(); }
+      if (!recorded) return { ok: false, reason: "persistence_failed" };
+    }
+    try { this.journal.completeOrder(clientOrderId); }
+    catch { return { ok: false, reason: "persistence_failed" }; }
+    this.running = false;
+    this._stopHealth();
+    this.pauseReason = null;
+    this.status = this.risk.halted ? "halt" : "stopped";
+    this.emit("status", this.status);
+    return { ok: true, kind: "canceled_unfilled", state: this.snapshot() };
+  }
+
+  async resolvePendingOrder({ clientOrderId, orderId, confirm = false, expectedKind } = {}) {
     const pending = this.journal.pendingOrder();
     if (!pending) {
       const existing = this.journal.restoreEntries.find((entry) =>
-        ["order_sent", "test_order"].includes(entry.type) && entry.clientOrderId === clientOrderId);
+        ["order_sent", "test_order", "order_reconciled_unfilled"].includes(entry.type) && entry.clientOrderId === clientOrderId);
       if (existing && (!orderId || existing.orderId === orderId)) return { ok: true, alreadyResolved: true, order: existing };
       return { ok: false, reason: "no_pending_order" };
     }
+    if (this._opening) return { ok: false, reason: "order_submission_in_progress" };
     if (pending.action === "SELL") return this._resolveSale({ clientOrderId, orderId, confirm });
     if (pending.clientOrderId !== clientOrderId) return { ok: false, reason: "client_order_id_mismatch" };
     if (confirm !== true || !orderId) return { ok: false, reason: "confirmation_required" };
+    const savedZero = this.journal.restoreEntries.find(row => row.type === "order_reconciled_unfilled" && row.clientOrderId === clientOrderId && row.orderId === orderId);
+    if (savedZero && expectedKind === "canceled_unfilled") return this._finishUnfilledOrder(pending, orderId, { evidence: savedZero.resolutionEvidence });
     const inspected = await this.inspectPendingOrder();
+    if (this.journal.pendingOrder() !== pending || this._opening) {
+      return { ok: false, reason: "pending_order_changed" };
+    }
+    if (expectedKind === "canceled_unfilled" || inspected?.kind === "canceled_unfilled") {
+      if (expectedKind !== "canceled_unfilled" || !inspected?.ok || inspected.kind !== expectedKind) {
+        return { ok: false, reason: inspected?.reason || "reconciliation_kind_changed" };
+      }
+      return this._finishUnfilledOrder(pending, orderId, inspected);
+    }
     if (!inspected || inspected.ok !== true) return { ok: false, reason: (inspected && inspected.reason) || "inspection_failed" };
     if (inspected.kind !== "filled" || !inspected.order || !inspected.evidence) {
       return { ok: false, reason: inspected.kind === "not_found" ? "not_found" : (inspected.reason || "not_filled") };
@@ -2115,13 +2216,13 @@ class Engine {
     // that merely needed the lot floor stopped trading for the rest of the session.
     // Paper books any size and only warns about the live lot; the floor is a live rule.
     const lot = this.mode === "auto"
-      ? this._lotFloor(quote, entryPrice, planned, maxTotalCostUsd)
+      ? this._lotFloor(quote, entryPrice, planned, maxTotalCostUsd, { maxPrice, orderType: isRestingLimit ? "GTC" : "FAK" })
       : { ok: true, size: planned, raised: false };
     if (!lot.ok) {
       this.risk.onSkip();
       this.status = "watching";
       this.journal.write({
-        type: "skip", reason: "below_min_stake", signal: ev.signal, openTs: bar.openTs,
+        type: "skip", reason: lot.reason, signal: ev.signal, openTs: bar.openTs,
         plannedUsd: planned, minStakeUsd: lot.minStakeUsd, minOrderSize: lot.minOrderSize,
         price: entryPrice ?? null,
       });
@@ -2129,7 +2230,7 @@ class Engine {
         level: "warn",
         message: `skip_lot: stake $${planned} is under the $${lot.minStakeUsd} minimum lot (${lot.minOrderSize} shares at ${entryPrice ?? "?"})`,
       });
-      this.emit("skip", { ...ev, reason: "below_min_stake", bar });
+      this.emit("skip", { ...ev, reason: lot.reason, bar });
       return null;
     }
     const size = lot.size;
@@ -2140,7 +2241,7 @@ class Engine {
         message: `stake_to_lot: $${planned} raised to $${size} for the ${lot.minOrderSize}-share minimum at ${entryPrice ?? "?"}`,
       });
     }
-    const lossCost = Math.ceil(Number(size) * perDollar(entryPrice, schedule).loss * 100 - 1e-9) / 100;
+    const lossCost = Math.ceil((lot.estimatedCost ?? Number(size) * perDollar(entryPrice, schedule).loss) * 100 - 1e-9) / 100;
     if (lossCost > maxTotalCostUsd + 1e-9) {
       this.pause("budget_exceeded: stake and fee exceed the remaining series or daily budget");
       this.journal.write({ type: "budget_blocked", sizeUsd: size, lossCost, remainingUsd: maxTotalCostUsd });
@@ -2149,7 +2250,7 @@ class Engine {
     if (this.risk.isCapped(entryPrice, schedule)) {
       const needed = this.risk.rawSize(entryPrice, schedule).toFixed(2);
       this.journal.write({ type: "stake_capped", needed, cap: this.risk.maxStakeUsd, step: this.risk.step });
-      this.emit("log", { level: "warn", message: `stake_capped: needed $${needed}, cap $${this.risk.maxStakeUsd} — a win will not recover the series` });
+      this.emit("log", { level: "warn", message: `stake_capped: needed $${needed}, cap $${this.risk.maxStakeUsd} — a win may not recover the series` });
     }
     const clientOrderId = `${new Date(bar.openTs).toISOString().slice(0, 10)}-${this.settings.timeframe || "15m"}-${bar.openTs}-${ev.signal}-${this.risk.step}`;
     const setup = this.setupAttribution();
@@ -2206,6 +2307,8 @@ class Engine {
           round,
           dryRun,
           maxPrice,
+          raiseToMinLot: true,
+          maxStakeUsd: this.risk.maxStakeUsd,
           maxTotalCostUsd,
           isActive: () => generation === this._executionGeneration,
           onPrepared: (evidence) => {
@@ -2250,7 +2353,7 @@ class Engine {
           status: "open",
           setup,
         };
-        this.markers.push(marker);
+        this.markers.push({ ...marker, size: Number(this.liveBet.sizeUsd).toFixed(2) });
         this.journal.write({
           type: "order_sent", ...order, mode: "auto", dryRun, clientOrderId,
           strike: round.strike, roundOpenTs: round.openTs, roundCloseTs: round.closeTs, placedAt,
@@ -2267,11 +2370,11 @@ class Engine {
         return order;
       } catch (err) {
         if (!err.ambiguous && !accepted) this.journal.completeOrder(clientOrderId);
-        if (err && err.code === "resting_unfilled") {
+        if (err && ["resting_unfilled", "below_min_stake", "price_above_max"].includes(err.code)) {
           this.risk.onSkip();
           this.status = "watching";
-          this.journal.write({ type: "skip", reason: "resting_unfilled", signal: ev.signal, openTs: bar.openTs });
-          this.emit("skip", { ...ev, reason: "resting_unfilled", bar });
+          this.journal.write({ type: "skip", reason: err.code, signal: ev.signal, openTs: bar.openTs });
+          this.emit("skip", { ...ev, reason: err.code, bar });
           return null;
         }
         const message = String(err.message || err);
@@ -2382,31 +2485,40 @@ class Engine {
     if (!opened.length) return null;
     const last = opened[opened.length - 1];
     const closed = entries.some((e) => e && e.type === "order_closed" && e.orderId === last.orderId);
-    if (closed) return null;
-    if (typeof this.live.probeOrder !== "function") return null;
-    const probe = await this.live.probeOrder(last.orderId).catch(() => ({ ok: false }));
+    if (closed || this.journal.restoreEntries.some(row => row.type === "order_reconciled_unfilled" && row.orderId === last.orderId)) return null;
+    const probe = await this._probeResting(last.orderId);
     if (probe.ok && probe.matched > 0) {
       this.journal.write({ type: "order_recovered_fill", orderId: last.orderId, matched: probe.matched });
       this._haltResting(`resting_order_recovered: ${last.orderId} matched ${probe.matched} shares while Vespera was not running; reconcile before trading`);
       return last.orderId;
     }
-    if (probe.ok && /CANCEL|EXPIRED/.test(probe.status)) {
+    if (this._restingClosedUnfilled(probe)) {
       this.journal.write({ type: "order_closed", orderId: last.orderId, filled: false });
       return last.orderId;
     }
-    const cancelled = await this.live.cancelOrder(last.orderId)
+    const cancelled = await Promise.resolve().then(() => this.live.cancelOrder(last.orderId))
       .catch((err) => ({ ok: false, reason: String((err && err.message) || err) }));
     this.journal.write({
       type: "order_cancel", orderId: last.orderId, ok: Boolean(cancelled.ok),
       reason: cancelled.ok ? "recovered_on_start" : cancelled.reason,
     });
-    if (cancelled.ok) {
+    const final = cancelled.ok ? await this._probeResting(last.orderId) : null;
+    if (this._restingClosedUnfilled(final)) {
       this.journal.write({ type: "order_closed", orderId: last.orderId, filled: false });
       this.emit("log", { level: "warn", message: `resting_recovered: withdrew ${last.orderId} left over from the previous run` });
     } else {
-      this._haltResting(`resting_order_recovered: ${last.orderId} could not be cancelled (${cancelled.reason})`);
+      this._haltResting(`resting_order_recovered: ${last.orderId} has an unverified final fill (${final?.reason || cancelled.reason || final?.status || "unknown"})`);
     }
     return last.orderId;
+  }
+
+  _probeResting(orderId) {
+    return Promise.resolve().then(() => this.live.probeOrder(orderId))
+      .catch(() => ({ ok: false, reason: "order_lookup_unavailable" }));
+  }
+
+  _restingClosedUnfilled(probe) {
+    return Boolean(probe?.ok && probe.matched === 0 && /^(?:CANCEL(?:L)?ED|EXPIRED)$/.test(probe.status));
   }
 
   /**
@@ -2423,24 +2535,32 @@ class Engine {
     const closeTs = Number(round && round.closeTs) || 0;
     const holdMs = Math.max(5, Number(this.settings.holdSeconds) || 45) * 1000;
     const deadline = Math.min(Date.now() + holdMs, closeTs ? closeTs - ROUND_CLOSE_MARGIN_MS : Infinity);
-    this.journal.write({
-      type: "order_live", mode: "auto", orderId, clientOrderId, side,
-      sizeUsd: placed.sizeUsd, limitPrice: placed.limitPrice, shares: placed.shares,
-      tokenId: placed.tokenId, slug: placed.slug,
-      roundOpenTs: round && round.openTs, roundCloseTs: closeTs || null, holdMs,
-    });
-    this.emit("log", {
-      level: "info",
-      message: `order_live: resting ${placed.shares ?? "?"} shares at ${placed.limitPrice ?? "?"} for up to ${Math.round(holdMs / 1000)}s`,
-    });
-    this.status = "order_live";
-    this.emit("status", this.status);
     let filled = false;
+    let observedMatched = 0;
+    const remember = (probe) => {
+      if (probe?.ok && probe.matched > observedMatched) {
+        observedMatched = probe.matched;
+        this.journal.recordOrderMatched(clientOrderId, probe.matched);
+      }
+    };
     try {
+      this.journal.write({
+        type: "order_live", mode: "auto", orderId, clientOrderId, side,
+        sizeUsd: placed.sizeUsd, limitPrice: placed.limitPrice, shares: placed.shares,
+        tokenId: placed.tokenId, slug: placed.slug,
+        roundOpenTs: round && round.openTs, roundCloseTs: closeTs || null, holdMs,
+      });
+      this.emit("log", {
+        level: "info",
+        message: `order_live: resting ${placed.shares ?? "?"} shares at ${placed.limitPrice ?? "?"} for up to ${Math.round(holdMs / 1000)}s`,
+      });
+      this.status = "order_live";
+      this.emit("status", this.status);
       for (;;) {
         await new Promise((resolve) => setTimeout(resolve, this.holdPollMs));
-        const probe = await this.live.probeOrder(orderId).catch(() => ({ ok: false }));
-        if (probe.ok) {
+        const probe = await this._probeResting(orderId);
+        if (probe?.ok) {
+          remember(probe);
           if (probe.size && probe.matched >= probe.size - 1e-6) { filled = true; break; }
           if (/CANCEL|EXPIRED/.test(probe.status)) break;
         }
@@ -2463,19 +2583,31 @@ class Engine {
           throw err;
         }
       }
-      const probe = await this.live.probeOrder(orderId).catch(() => ({ ok: false }));
-      if (!probe.ok || !(probe.matched > 0)) {
+      const probe = await this._probeResting(orderId);
+      remember(probe);
+      if (observedMatched === 0 && this._restingClosedUnfilled(probe)) {
         this.journal.write({ type: "order_closed", orderId, filled: false });
         this.emit("log", { level: "info", message: "resting_unfilled: nothing matched inside the hold window" });
         const err = new Error("resting_unfilled");
         err.code = "resting_unfilled";
         throw err;
       }
+      if (!(observedMatched > 0 || (probe?.ok && probe.matched > 0))) {
+        throw new Error(probe?.reason || "resting_final_fill_unverified");
+      }
       const settled = await this.live.settleResting({
         orderId, side, quote, sizeUsd: size, tokenId: placed.tokenId, slug: placed.slug,
       });
-      this.journal.write({ type: "order_closed", orderId, filled: Boolean(settled.filled), shares: settled.shares });
+      if (!settled?.filled) throw new Error("resting_trade_evidence_missing");
+      this.journal.write({ type: "order_closed", orderId, filled: true, shares: settled.shares });
       return settled;
+    } catch (err) {
+      if (err?.ambiguous || err?.code === "resting_unfilled") throw err;
+      // The venue already accepted the order. Any local failure after that
+      // point must leave the durable reconciliation lock intact.
+      throw Object.assign(new Error(`order_outcome_unknown: ${orderId} (${err?.message || err})`), {
+        code: "order_outcome_unknown", ambiguous: true,
+      });
     } finally {
       this.resting = null;
       if (this.status === "order_live") this.status = "watching";
@@ -2501,11 +2633,24 @@ class Engine {
    * Raise the stake to the lot when the caps and the budget allow it, otherwise
    * skip the round — never send an order the venue is certain to refuse.
    */
-  _lotFloor(quote, price, plannedUsd, budgetUsd) {
+  _lotFloor(quote, price, plannedUsd, budgetUsd, options = {}) {
     const size = Number(plannedUsd);
     const minOrderSize = Number(quote && quote.minOrderSize);
     if (!(minOrderSize > 0) || !(Number(price) > 0 && Number(price) < 1)) {
       return { ok: true, size: plannedUsd, raised: false };
+    }
+    if (typeof this.live.fitEntryLot === "function") {
+      let fitted;
+      try { fitted = this.live.fitEntryLot(quote, plannedUsd, { ...options, maxStakeUsd: this.risk.maxStakeUsd }); }
+      catch (err) {
+        if (err.code !== "price_above_max") throw err;
+        return { ok: false, reason: err.code, minOrderSize };
+      }
+      if (!fitted.ok) return { ...fitted, minOrderSize };
+      const raised = Number(fitted.size) > size;
+      if (raised && Math.ceil(fitted.estimatedCost * 100 - 1e-9) / 100 > budgetUsd + 1e-9)
+        return { ok: false, reason: "below_min_stake", minStakeUsd: Number(fitted.size), minOrderSize };
+      return { ...fitted, raised, minOrderSize };
     }
     // A marketable buy is priced at the ask plus slippage, so the lot costs at least this.
     const minStakeUsd = Math.ceil(minOrderSize * Number(price) * 100 - 1e-9) / 100;

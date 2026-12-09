@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { localDay } = require("./stats");
 
 /**
  * Append-only journal with rotation.
@@ -13,8 +14,12 @@ const path = require("path");
 const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_FILES = 5;
 const MAX_MEMORY_ENTRIES = 5000;
+// Retain enough history for a destination executor whose local day includes
+// rows the source already considers yesterday (including a DST fallback).
+const DAILY_HANDOFF_MS = 26 * 60 * 60 * 1000;
 const REPLAY_TYPES = new Set([
   "order_sent",
+  "order_reconciled_unfilled",
   "sale_progress",
   "test_order",
   "settled",
@@ -114,9 +119,16 @@ class Journal {
     const lastByBook = new Map();
     let lastPaperReset = null;
     let lastTestOrder = null;
+    const today = localDay();
+    const handoffCutoff = Date.now() - DAILY_HANDOFF_MS;
     for (const entry of entries) {
       if (entry.type === "paper_reset") lastPaperReset = entry;
       if (entry.type === "test_order") lastTestOrder = entry;
+      if (entry.type === "order_reconciled_unfilled" && entry.clientOrderId === this._pendingOrder?.clientOrderId) protectedEntries.add(entry);
+      // The rolling replay cap cannot erase losses (or profits) from the
+      // current day. Daily trading headroom is not a lifetime-history metric.
+      if (entry.type === "settled" && entry.ts &&
+          (localDay(entry.ts) === today || Date.parse(entry.ts) >= handoffCutoff)) protectedEntries.add(entry);
       if (entry.type === "order_sent" || entry.type === "sale_progress" || entry.type === "settled" || entry.type === "settlement_provisional") {
         const book = entry.mode === "auto" ? (entry.dryRun ? "dry" : "live") : "paper";
         lastByBook.set(book, entry);
@@ -394,6 +406,14 @@ class Journal {
     this._atomicJson(this.pendingPath, { version: 1, entry: next });
     this._pendingOrder = next;
     return next;
+  }
+
+  recordOrderMatched(clientOrderId, matched) {
+    const pending = this._pendingOrder;
+    if (!pending || pending.clientOrderId !== clientOrderId || !(matched > Number(pending.observedMatched || 0))) return;
+    const next = { ...pending, observedMatched: matched };
+    this._atomicJson(this.pendingPath, { version: 1, entry: next });
+    this._pendingOrder = next;
   }
 
   completeOrder(clientOrderId) {

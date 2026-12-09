@@ -2421,17 +2421,26 @@
           if (result.ok && result.kind === "filled") {
             inspectedOrder = result;
             showReconciliation(`${result.order.orderId} · ${result.order.side} · $${result.order.sizeUsd} · ${result.order.shares} shares @ ${Number(result.order.price).toFixed(5)} · fee $${result.order.feeUsd}`);
+            $("restorePendingFill").textContent = t("restoreFill");
+            $("restorePendingFill").hidden = false;
+          } else if (result.ok && result.kind === "canceled_unfilled") {
+            inspectedOrder = result;
+            showReconciliation(`${result.evidence.orderId} · ${t("confirmedZeroFill")}`);
+            $("restorePendingFill").textContent = t("releaseCanceledOrder");
             $("restorePendingFill").hidden = false;
           } else showReconciliation(result.reason === "no_pending_order" ? t("reconciliationNone") : `${t("reconciliationBlocked")} ${result.reason || "unavailable"}`);
         } catch { showReconciliation(`${t("reconciliationBlocked")} unavailable`); }
         finally { reconciliationBusy(false); }
       };
       $("restorePendingFill").onclick = async () => {
-        if (!inspectedOrder || !window.confirm(t("restoreFillConfirm"))) return;
+        if (!inspectedOrder) return;
+        const unfilled = inspectedOrder.kind === "canceled_unfilled";
+        if (!window.confirm(t(unfilled ? "releaseCanceledConfirm" : "restoreFillConfirm"))) return;
         reconciliationBusy(true);
         try {
-          const result = await window.vespera.resolvePendingOrder({ clientOrderId: inspectedOrder.clientOrderId, orderId: inspectedOrder.order.orderId, confirm: true });
-          showReconciliation(result.ok ? t("reconciliationRestored") : `${t("reconciliationBlocked")} ${result.reason || "unavailable"}`);
+          const result = await window.vespera.resolvePendingOrder({ clientOrderId: inspectedOrder.clientOrderId, orderId: unfilled ? inspectedOrder.evidence.orderId : inspectedOrder.order.orderId, confirm: true,
+            expectedKind: unfilled ? "canceled_unfilled" : "filled" });
+          showReconciliation(result.ok ? t(unfilled ? "canceledOrderReleased" : "reconciliationRestored") : `${t("reconciliationBlocked")} ${result.reason || "unavailable"}`);
           if (result.ok) { inspectedOrder = null; $("restorePendingFill").hidden = true; renderSnap(await window.vespera.snapshot()); }
         } catch { showReconciliation(`${t("reconciliationBlocked")} unavailable`); }
         finally { reconciliationBusy(false); }

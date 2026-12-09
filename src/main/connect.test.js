@@ -81,7 +81,7 @@ const status = (res) => Object.fromEntries(res.checks.map((c) => [c.id, c.status
       region: "ok",
       key: "ok",
       wallet: "ok",
-      walletType: "ok",
+      walletType: "warn",
       clobKeys: "ok",
       market: "ok",
       balance: "warn", // $25 covers the first bet but not a full ×2 series of six
@@ -163,7 +163,7 @@ const status = (res) => Object.fromEntries(res.checks.map((c) => [c.id, c.status
 
     res = await engineWith(fakeClient()).connect({ walletAddress: WALLET, privateKey: TEST_PK, walletType: "POLY_GNOSIS_SAFE" });
     const wt = res.checks.find((c) => c.id === "walletType");
-    assert.deepStrictEqual([wt.status, wt.used, wt.detected], ["warn", "POLY_GNOSIS_SAFE", "DEPOSIT_WALLET"]);
+    assert.deepStrictEqual([wt.status, wt.used, wt.detected], ["fail", "POLY_GNOSIS_SAFE", "DEPOSIT_WALLET"]);
   }
 
   console.log("connect tests ok");

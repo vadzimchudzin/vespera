@@ -88,7 +88,7 @@ async function run() {
 
   let posts = 0;
   const venue = new PolymarketAdapter({ privateKey: key, walletAddress: signer, apiKey: "test", apiSecret: "cw==", apiPassphrase: "test", client: {
-    configure() {}, async postOrder() { posts += 1; return { ok: true, status: 200, json: { orderID: hash } }; },
+    configure() {}, async getOrderBook() { return {ok:true,json:{market:"test-market",asset_id:"123",neg_risk:false}}; }, async clobMarketInfo() { return {ok:true,json:{v:"v1",c:"test-market",t:[{t:"123"}]}}; }, async postOrder() { posts += 1; return { ok: true, status: 200, json: { orderID: hash } }; },
   } });
   await assert.rejects(venue.marketBuy({ tokenId: "123", makerAmount: "5000000", takerAmount: "10000000", side: 0,
     onPrepared: async (evidence) => { assert.match(evidence.orderId, /^0x[a-f0-9]{64}$/); throw new Error("disk_failure"); } }), /disk_failure/);

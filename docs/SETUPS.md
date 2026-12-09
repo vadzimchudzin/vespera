@@ -99,12 +99,23 @@ Public Gamma checks on 2026-10-07 established:
 - `bitcoin-up-or-down-october-7-2026-12am-et` (also Ethereum/Solana/XRP):
   UTC 04:00–05:00, Up/Down, accepting orders, Binance 1h open/close rules.
 
-Four-hour slugs use a UTC-floored Unix start. Hourly slugs use the named date/hour
-in `America/New_York`, including DST. The returned market must match the exact
-slug, UTC start/end, distinct Up/Down token IDs, resolution source and comparison
-rule. An ambiguous repeated ET hour is rejected if Gamma returns the wrong UTC
-round. These are public read-only checks, not proof of live fills or availability
-for every future round.
+Current hourly slugs use `<asset>-updown-1h-<unixStart>` and the asset's
+Chainlink 60-second TWAP. A missing epoch slug permits the historical
+ET-labeled Binance contract only if its exact UTC interval matches. Distinct
+epochs distinguish repeated ET clock hours. Current 4h markets use Unix
+starts on the venue's Eastern Time schedule, which can differ from the
+Binance UTC chart. Discovery checks the expected ET-aligned start and can
+try an exact legacy UTC-bucket slug after an explicit 404. Gamma's returned
+slug, UTC start/end, distinct Up/Down token IDs, settlement source and
+comparison rule must agree. Missing or unverifiable rounds are not filled
+in with a different timeframe or settlement feed.
+
+A manual current-round quote can use the venue's shifted window. Strategy
+quotes tied to a chart candle require the exact same opening time, so a
+UTC-based 4h strategy does not silently trade a different window in winter.
+This does not realign the strategy's candle data or change the independent
+Binance-versus-Chainlink price semantics. The four-hour schedule is based
+on observed venues, not a guarantee of listings around future DST changes.
 
 Reference: [Gamma market discovery](https://docs.polymarket.com/market-data/discover-markets).
 Real-money results still follow the final venue checks described in

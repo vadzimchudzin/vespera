@@ -591,7 +591,7 @@ async function payoutCase({ payout, side, settleClose, expectPnl, label }) {
         eventBySlug: async () => ({
           ok: true,
           status: 200,
-          json: { markets: [{ closed: true, umaResolutionStatus: "resolved", clobTokenIds: '["111","222"]', outcomes: '["Up","Down"]', outcomePrices: '["0","1"]' }] },
+          json: { markets: [{ closed: true, umaResolutionStatus: "resolved", version: "v1", clobTokenIds: '["111","222"]', outcomes: '["Up","Down"]', outcomePrices: '["0","1"]' }] },
         }),
       },
     });

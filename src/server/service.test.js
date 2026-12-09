@@ -613,3 +613,27 @@ test("a restarted server-owned Auto session reports its wallet, never the restor
   state = await reported(second.root);
   assert.deepEqual([state.liveBalance.ok, state.liveBalance.value, state.liveBalance.source], [true, "85.56", "live"]);
 });
+
+test("pending order inspection returns the public confirmation hash without exposing keys", async (t) => {
+  const ctx = await setup();
+  t.after(() => ctx.service.close());
+  await activate(ctx.root);
+  const orderId = `0x${"a".repeat(64)}`;
+  const privateKey = `0x${"b".repeat(64)}`;
+  const host = ctx.service.host;
+  host.engine = { settings: { privateKey } };
+  let current = { ok: true, kind: "canceled_unfilled", evidence: { orderId, privateKey }, message: `hash=${orderId} key=${privateKey}` };
+  const original = host.call.bind(host);
+  host.call = (method, args) => method === "inspectPendingOrder" ? current : original(method, args);
+  const inspect = async (requestId) => (await request(ctx.root, "/v1/command", { method: "POST", body: { deviceId: DEVICE, requestId, method: "inspectPendingOrder" } })).body;
+  const canceled = await inspect("inspect-canceled");
+  assert.equal(canceled.evidence.orderId, orderId);
+  assert.equal(canceled.evidence.privateKey, undefined);
+  assert.equal(canceled.message, "hash=[redacted-key] key=[redacted]");
+  current = { ok: true, kind: "filled", evidence: { orderId }, order: { orderId } };
+  const filled = await inspect("inspect-filled");
+  assert.equal(filled.evidence.orderId, orderId);
+  assert.equal(filled.order.orderId, orderId);
+  current = { ok: true, kind: "canceled_unfilled", evidence: { orderId: privateKey } };
+  assert.equal((await inspect("inspect-known-key")).evidence.orderId, "[redacted]");
+});

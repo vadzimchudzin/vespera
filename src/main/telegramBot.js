@@ -584,6 +584,11 @@ class TelegramBot {
     try { result = await this._call("reconcilePendingOrder"); }
     catch (error) { result = { ok: false, reason: error?.code || "inspection_failed" }; }
     if (result?.reason === "no_pending_order") return this._reply(chatId, ru ? "Неразобранных ордеров нет." : "No unresolved order.");
+    if (result?.reason === "canceled_unfilled") {
+      return this._reply(chatId, ru
+        ? "Polymarket подтвердил отмену ордера без исполнения. Откройте Vespera на компьютере, проверьте ордер и подтвердите его снятие. Торговля не возобновится автоматически."
+        : "Polymarket confirmed the order was canceled without a fill. Open Vespera on the desktop, inspect the order, and confirm Release canceled order. Trading will not resume automatically.");
+    }
     if (!result?.ok) {
       return this._reply(chatId, ru
         ? `Ордер ${result?.clientOrderId || ""} пока не подтверждён Polymarket (${result?.reason || "unknown"}). Ничего не записано; повторите позже.`

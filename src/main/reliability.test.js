@@ -279,7 +279,7 @@ async function run() {
       privateKey: "0x" + "11".repeat(32),
       walletAddress: "0x1111111111111111111111111111111111111111",
       apiKey: "test", apiSecret: "cw==", apiPassphrase: "test",
-      client: { configure() {}, async postOrder() {
+      client: { configure() {}, async getOrderBook() { return {ok:true,json:{market:"test-market",asset_id:"1",neg_risk:false}}; }, async clobMarketInfo() { return {ok:true,json:{v:"v1",c:"test-market",t:[{t:"1"}]}}; }, async postOrder() {
         if (!reply) throw new Error("socket closed");
         return reply;
       } },

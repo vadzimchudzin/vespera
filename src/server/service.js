@@ -561,7 +561,19 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
             saveOwner();
           }
           finishRequest(id);
-          return clean(safeResult, 0, redactions);
+          const cleaned = clean(safeResult, 0, redactions);
+          // The desktop must return this public venue hash to explicitly confirm recovery.
+          // Keep the generic key scrubber everywhere else, including logs and snapshots.
+          if (body.method === "inspectPendingOrder" && safeResult?.ok &&
+              ["canceled_unfilled", "filled"].includes(safeResult.kind)) {
+            const orderId = safeResult.evidence?.orderId;
+            if (typeof orderId === "string" && /^0x[a-f0-9]{64}$/i.test(orderId) &&
+                !redactions.some(secret => secret.length >= 4 && orderId.toLowerCase().includes(secret.toLowerCase()))) {
+              cleaned.evidence.orderId = orderId;
+              if (safeResult.order?.orderId === orderId && cleaned.order) cleaned.order.orderId = orderId;
+            }
+          }
+          return cleaned;
         } catch (error) {
           if (isDefiniteRefusal(body.method, error)) {
             finishRequest(id);

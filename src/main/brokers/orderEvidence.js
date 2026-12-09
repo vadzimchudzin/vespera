@@ -3,6 +3,7 @@
 const { takerFee } = require("../fees");
 
 const terminal = new Set(["MATCHED", "CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED"]);
+const canceled = new Set(["CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED"]);
 const statusOf = (value) => String(value || "").toUpperCase().replace(/^ORDER_STATUS_|^TRADE_STATUS_/, "");
 const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const positive = (value) => value != null && value !== "" && Number.isFinite(Number(value)) && Number(value) > 0;
@@ -120,6 +121,14 @@ async function inspectOrder(client, pending, walletAddress, { now = Date.now() }
       String(order.asset_id) !== String(prepared.tokenId) || String(order.side).toUpperCase() !== "BUY") return fail("order_identity_mismatch");
   const status = statusOf(order.status);
   if (!terminal.has(status)) return fail("order_not_terminal");
+  // An exact, terminal order response is affirmative evidence. An absent
+  // order, an absent trade list, or an empty history cannot prove no fill.
+  const exactZero = (value) => value === 0 || (typeof value === "string" && /^0+(?:\.0+)?$/.test(value));
+  if (canceled.has(status) && exactZero(order.size_matched) && Array.isArray(order.associate_trades) && !order.associate_trades.length &&
+      typeof prepared.tokenId === "string" && prepared.tokenId.length > 0 && Number(pending.observedMatched || 0) === 0) {
+    return { ok: true, kind: "canceled_unfilled", evidence: { orderId: prepared.orderId, maker: prepared.maker,
+      tokenId: prepared.tokenId, status, matched: 0, tradeIds: [], checkedAt: now } };
+  }
   const matched = Number(order.size_matched);
   if (!positive(order.size_matched) || !Array.isArray(order.associate_trades) || !order.associate_trades.length) return fail("order_fill_unproven");
   const ids = [...new Set(order.associate_trades)];

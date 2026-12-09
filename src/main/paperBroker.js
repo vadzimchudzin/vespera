@@ -96,7 +96,7 @@ class PaperBroker {
    * TZ: signal on closed S, bet on S+1. Settle when S+1 closes vs strike (close of S).
    * Flat (close === strike) resolves UP, as Polymarket's ">= start price" rule does.
    */
-  settle(nextBar) {
+  settle(nextBar, beforeApply) {
     if (!this.openBet) return null;
     if (this.openBet.roundCloseTs && nextBar.closeTs && nextBar.closeTs < this.openBet.roundCloseTs) {
       return null;
@@ -112,22 +112,26 @@ class PaperBroker {
       ? Number(this.openBet.shares)
       : size.toNumber() * (Number(this.openBet.payout) > 1 ? Number(this.openBet.payout) : 2);
     let pnl = size.add(fee).mul(-1);
+    let balance = this.balance;
     if (won) {
       const gross = Decimal(shares);
-      this.balance = this.balance.add(gross);
+      balance = balance.add(gross);
       pnl = gross.sub(size).sub(fee);
     }
 
     const settled = {
       ...this.openBet,
-      status: won ? "win" : "loss",
+      // The market side selects the payout, but the ledger selects the result.
+      status: pnl.cents >= 0 ? "win" : "loss",
       outcome,
       settleClose: close,
       settledAt: Date.now(),
       holdMs: Date.now() - this.openBet.placedAt,
       pnl: pnl.toFixed(2),
-      balanceAfter: this.balance.toFixed(2),
+      balanceAfter: balance.toFixed(2),
     };
+    if (beforeApply) beforeApply(settled);
+    this.balance = balance;
     this.history.unshift(settled);
     this.openBet = null;
     return settled;

@@ -89,7 +89,7 @@ async function run() {
   {
     const cancelled = [];
     const e = engine({
-      async probeOrder() { return { ok: true, status: "LIVE", matched: 0, size: 10 }; },
+      async probeOrder() { return { ok: true, status: cancelled.length ? "CANCELED" : "LIVE", matched: 0, size: 10 }; },
       async cancelOrder(id) { cancelled.push(id); return { ok: true }; },
       async settleResting() { throw new Error("must not settle an empty order"); },
     });
@@ -139,6 +139,7 @@ async function run() {
     assert.deepStrictEqual(cancelled, [HASH], "the unfilled rest is withdrawn");
     assert.strictEqual(bets(e).length, 1, `the partial maker fill is booked (pause: ${e.pauseReason})`);
     assert.strictEqual(e.liveBet.shares, 6);
+    assert.strictEqual(bets(e)[0].size, "2.52", "chart shows confirmed collateral, not the planned $5.00");
     assert.strictEqual(e.liveBet.entryPrice, 0.42);
     assert.strictEqual(e.running, true, "a proven fill does not pause the session");
     assert.ok(!e.journal.pendingOrder(), "nothing is left unresolved");
@@ -158,6 +159,28 @@ async function run() {
     assert.ok(/order_outcome_unknown/.test(String(e.pauseReason)), e.pauseReason);
     assert.ok(e.journal.pendingOrder(), "the order stays pending until it is reconciled");
     assert.ok(!e.journal.entries.some((x) => x.type === "venue_failure"), "an unknown outcome is not 'Polymarket unavailable'");
+  }
+
+  // Cancellation alone does not show how many shares matched before it.
+  {
+    let cancelled = false;
+    const e = engine({
+      async probeOrder() {
+        return cancelled ? { ok: false, reason: "order_lookup_unavailable" }
+          : { ok: true, status: "CANCELED", matched: 2, size: 10 };
+      },
+      async cancelOrder() { cancelled = true; return { ok: true }; },
+      async settleResting() { throw new Error("unreachable"); },
+    });
+    e.running = true;
+    await e._openFromSignal(signal, roundBar());
+    assert.strictEqual(e.status, "paused");
+    assert.ok(e.journal.pendingOrder(), "possibly matched shares must stay locked");
+    assert.ok(!e.journal.entries.some((x) => x.type === "order_closed" && x.filled === false));
+    const restarted = new Engine({ userDataDir: e.userDataDir, settings: e.settings,
+      market: { on() {}, bars: [] }, live: {} });
+    assert.strictEqual((await restarted.start({ confirmLive: true })).reason, "order_outcome_unknown");
+    e.dispose(); restarted.dispose();
   }
 
   // A cancel that fails leaves a live order: the session stops instead of trading blind.
@@ -195,7 +218,7 @@ async function run() {
         hasPrivateKey() { return true; },
         async getBalance() { return 100; },
         async getQuote() { return { ok: true, price: 0.5, minOrderSize: 5 }; },
-        async probeOrder() { return { ok: true, status: "LIVE", matched: 0, size: 10 }; },
+        async probeOrder() { return { ok: true, status: cancelled ? "CANCELED" : "LIVE", matched: 0, size: 10 }; },
         async cancelOrder(id) { cancelled += 1; assert.strictEqual(id, HASH); return { ok: true }; },
       },
     });
@@ -260,6 +283,8 @@ async function run() {
     assert.strictEqual(placed.filled, false, "a resting order is not a fill");
     const probe = await venue.probeOrder(HASH);
     assert.deepStrictEqual([probe.status, probe.matched], ["LIVE", 0]);
+    venue.client.getOrder = async () => ({ ok: true, json: { status: "CANCELED", original_size: "10" } });
+    assert.strictEqual((await venue.probeOrder(HASH)).ok, false, "missing matched size is not evidence of zero fills");
     assert.strictEqual((await venue.cancelOrder(HASH)).ok, true);
 
     venue.client.postOrder = async () => ({ ok: true, status: 200, json: { success: true } });

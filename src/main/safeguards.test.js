@@ -178,7 +178,7 @@ const bar = (openTs) => ({ openTs, closeTs: openTs + 899_999, open: 100, high: 1
       apiKey: "k",
       apiSecret: "cw==",
       apiPassphrase: "p",
-      walletType: "EOA",
+      walletType: "AUTO",
       client: {
         configure() {},
         async balanceAllowance() { return { ok: true, json: { balance: "100000000" } }; },

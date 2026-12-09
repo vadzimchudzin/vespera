@@ -285,8 +285,10 @@ class ExecutionHost {
         : e.start(args[0] || {});
       case "stop": e.stop(); return e.snapshot();
       case "inspectPendingOrder": {
+        const pending = e.journal.pendingOrder();
         const result = await e.inspectPendingOrder();
-        return { ...result, clientOrderId: e.journal.pendingOrder()?.clientOrderId || null };
+        if (e.journal.pendingOrder() !== pending) return { ok: false, reason: "pending_order_changed" };
+        return { ...result, clientOrderId: pending?.clientOrderId || null };
       }
       case "resolvePendingOrder": return e.resolvePendingOrder(args[0] || {});
       case "reconcilePendingOrder": {

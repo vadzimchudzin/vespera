@@ -492,8 +492,9 @@ class ClobClient {
     return this.request(`${this.clobUrl}${path}`, { method: "GET", headers });
   }
 
-  async balanceAllowance() {
-    const qs = new URLSearchParams({ asset_type: "COLLATERAL" });
+  async balanceAllowance({ assetType = "COLLATERAL", tokenId } = {}) {
+    const qs = new URLSearchParams({ asset_type: assetType });
+    if (tokenId != null) qs.set("token_id", String(tokenId));
     if (this.signatureType != null) qs.set("signature_type", String(this.signatureType));
     return this.authGet(`/balance-allowance?${qs}`);
   }
