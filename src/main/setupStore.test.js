@@ -1,10 +1,11 @@
 "use strict";
 
 const assert = require("assert");
+const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { SetupStore, SETUP_FIELDS, settingsFromEngine } = require("./setupStore");
+const { SetupStore, SETUP_FIELDS, settingsFromEngine, fingerprint } = require("./setupStore");
 const { Engine } = require("./engine");
 
 function dir() { return fs.mkdtempSync(path.join(os.tmpdir(), "vespera-setups-")); }
@@ -15,6 +16,12 @@ function engineSettings() {
 
 const settings = engineSettings();
 assert.deepStrictEqual(Object.keys(settings).sort(), SETUP_FIELDS.slice().sort());
+// Every saved field needs a default in the settings store, otherwise the engine has no
+// value for it and saving a setup fails on a fresh install.
+{
+  const { DEFAULTS: STORED } = require("./settingsStore");
+  for (const key of SETUP_FIELDS) assert.ok(Object.hasOwn(STORED, key), `settings store default for ${key}`);
+}
 assert.equal(settings.timeframe, "4h", "paper setups retain a listed 4h timeframe");
 
 const root = dir();
@@ -71,4 +78,82 @@ assert.equal(fs.readFileSync(store.file, "utf8"), beforeTooLarge);
 const corruptRoot = dir();
 fs.writeFileSync(path.join(corruptRoot, "setups.json"), "{broken", { mode: 0o600 });
 assert.throws(() => new SetupStore(corruptRoot), /setup_store_corrupt/);
+
+// The library is editable: a setup can be renamed or removed, and its history still never changes.
+const editable = new SetupStore(dir());
+const kept = editable.saveSetup({ name: "Kept", settings });
+editable.saveSetup({ id: kept.id, name: "Kept", settings: changed });
+editable.setActive({ id: kept.id, version: 2 });
+const renamed = editable.renameSetup({ id: kept.id, name: "Renamed" });
+assert.deepStrictEqual([renamed.name, renamed.renamed], ["Renamed", true]);
+assert.equal(editable.listSetups()[0].name, "Renamed");
+assert.equal(editable.getVersion(kept.id, 2).name, "Renamed", "the newest version carries the setup name");
+assert.equal(editable.getVersion(kept.id, 1).name, "Kept", "older versions keep the label they were saved with");
+assert.equal(editable.getVersion(kept.id, 2).settings.fastPeriod, 30, "renaming never touches settings");
+assert.equal(editable.renameSetup({ id: kept.id, name: "Renamed" }).renamed, false, "the same label is a no-op");
+assert.throws(() => editable.renameSetup({ id: kept.id, name: "   " }), /invalid_setup_name/);
+assert.throws(() => editable.renameSetup({ id: require("crypto").randomUUID(), name: "Nope" }), /setup_not_found/);
+const other = editable.saveSetup({ name: "Other", settings });
+const removed = editable.deleteSetup({ id: kept.id });
+assert.deepStrictEqual([removed.name, removed.versions, removed.clearedActive], ["Renamed", 2, true]);
+assert.equal(editable.listSetups().length, 1);
+assert.equal(editable.value.activeSetup, null, "deleting the active setup clears the active reference");
+assert.throws(() => editable.deleteSetup({ id: kept.id }), /setup_not_found/);
+assert.equal(new SetupStore(editable.dir).listSetups().length, 1, "the removal is durable");
+assert.equal(editable.deleteSetup({ id: other.id }).clearedActive, false, "removing a setup that is not active keeps the reference");
+assert.equal(new SetupStore(editable.dir).value.activeSetup, null);
+
+// A deletion travels with the library: a handoff cannot resurrect it.
+{
+  const desktop = new SetupStore(dir());
+  const server = new SetupStore(dir());
+  const kept = desktop.saveSetup({ name: "Desk", settings });
+  const doomed = desktop.saveSetup({ name: "Doomed", settings });
+  desktop.setActive({ id: doomed.id, version: 1 });
+  // the other device gets the same library through a handoff
+  server.importLibrary(structuredClone(desktop.value));
+  assert.equal(server.listSetups().length, 2);
+
+  desktop.deleteSetup({ id: doomed.id });
+  assert.equal(desktop.value.deleted.length, 1, "the removal leaves a marker");
+  server.importLibrary(structuredClone(desktop.value));
+  assert.equal(server.listSetups().length, 1, "the merge drops what was deleted");
+  assert.equal(server.listSetups()[0].id, kept.id);
+  assert.equal(server.value.activeSetup, null, "an active reference to a deleted setup is cleared");
+
+  // the deletion survives the other way round too
+  desktop.importLibrary(structuredClone(server.value));
+  assert.equal(desktop.listSetups().length, 1, "re-importing does not bring it back");
+
+  // an explicit save over a deleted id is a decision to keep it
+  const again = desktop.saveSetup({ id: doomed.id, name: "Doomed", settings });
+  assert.equal(again.id, doomed.id);
+  assert.equal(desktop.value.deleted.length, 0, "saving clears the marker");
+  assert.equal(desktop.listSetups().length, 2);
+}
+// A library written before entryStyle/holdSeconds existed still loads, and is
+// upgraded on disk so its fingerprints cover the new fields from then on.
+{
+  const legacyRoot = dir();
+  const legacySettings = { ...settings };
+  delete legacySettings.entryStyle;
+  delete legacySettings.holdSeconds;
+  const id = crypto.randomUUID();
+  const legacyRow = {
+    id, version: 1, name: "Legacy", createdAt: new Date().toISOString(),
+    fingerprint: fingerprint(legacySettings, "4h", "4h"),
+    settings: legacySettings, signalTimeframe: "4h", marketTimeframe: "4h",
+  };
+  const file = path.join(legacyRoot, "setups.json");
+  fs.writeFileSync(file, JSON.stringify({ version: 1, setups: [{ id, name: "Legacy", versions: [legacyRow] }], activeSetup: null }), { mode: 0o600 });
+  const upgraded = new SetupStore(legacyRoot);
+  const row = upgraded.listSetups()[0].versions[0];
+  assert.equal(row.settings.entryStyle, "market", "the missing field takes its default");
+  assert.equal(row.settings.holdSeconds, 45);
+  assert.notEqual(row.fingerprint, legacyRow.fingerprint, "the fingerprint covers the new field");
+  const onDisk = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(onDisk.setups[0].versions[0].settings.holdSeconds, 45, "the upgrade is written back once");
+  assert.equal(new SetupStore(legacyRoot).listSetups()[0].versions[0].settings.entryStyle, "market", "and reloads cleanly");
+}
+
 console.log("setup store tests ok");

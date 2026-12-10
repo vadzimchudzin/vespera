@@ -492,10 +492,36 @@ class ClobClient {
     return this.request(`${this.clobUrl}${path}`, { method: "GET", headers });
   }
 
-  async balanceAllowance() {
-    const qs = new URLSearchParams({ asset_type: "COLLATERAL" });
+  async balanceAllowance({ assetType = "COLLATERAL", tokenId } = {}) {
+    const qs = new URLSearchParams({ asset_type: assetType });
+    if (tokenId != null) qs.set("token_id", String(tokenId));
     if (this.signatureType != null) qs.set("signature_type", String(this.signatureType));
     return this.authGet(`/balance-allowance?${qs}`);
+  }
+
+  /**
+   * Cancel a resting order. The route is DELETE /order with the order hash in
+   * the body, signed like any other L2 call. A resting entry can only be
+   * offered because this exists: an order that outlives its round without a
+   * way to withdraw it would be a position nobody is tracking.
+   */
+  async cancelOrder(orderId) {
+    if (!/^0x[a-f0-9]{64}$/i.test(orderId || "")) throw new Error("invalid_order_hash");
+    if (!this.hasL2()) {
+      return { ok: false, status: 0, latencyMs: 0, json: null, raw: "missing_l2" };
+    }
+    const path = "/order";
+    const bodyObj = { orderID: String(orderId) };
+    const headers = l2Headers({
+      address: this.authAddress(),
+      apiKey: this.apiKey,
+      secret: this.apiSecret,
+      passphrase: this.apiPassphrase,
+      method: "DELETE",
+      path,
+      body: bodyObj,
+    });
+    return this.request(`${this.clobUrl}${path}`, { method: "DELETE", headers, body: bodyObj });
   }
 
   async getOrder(orderId) {
@@ -505,6 +531,17 @@ class ClobClient {
 
   async getTrade(tradeId, makerAddress) {
     const qs = new URLSearchParams({ id: String(tradeId), maker_address: String(makerAddress) });
+    return this.authGet(`/data/trades?${qs}`);
+  }
+
+  /** One page of our trade history, filtered by maker_address / asset_id / market. */
+  async listTrades(filter = {}, cursor = "") {
+    const qs = new URLSearchParams();
+    for (const key of ["maker_address", "asset_id", "market", "before", "after"]) {
+      if (filter[key] != null && filter[key] !== "") qs.set(key, String(filter[key]));
+    }
+    if (!qs.get("maker_address")) throw new Error("maker_address_required");
+    if (cursor) qs.set("next_cursor", String(cursor));
     return this.authGet(`/data/trades?${qs}`);
   }
 }

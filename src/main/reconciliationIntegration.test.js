@@ -9,7 +9,7 @@ const { PolymarketAdapter } = require("./brokers/polymarketAdapter");
 const { orderHash } = require("./brokers/orderSigner");
 const { ethers } = require("ethers");
 
-async function run() {
+async function run(exchangeVersion = 2) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vespera-authority-"));
   let host;
   let seenHash;
@@ -18,7 +18,9 @@ async function run() {
   let posts = 0;
   const venue = new PolymarketAdapter({ privateKey: key, walletAddress: maker, apiKey: "test", apiSecret: "cw==", apiPassphrase: "test", client: {
     configure() {},
-    async postOrder(signed) { posts += 1; seenHash = orderHash(signed.order); throw new Error("response_lost"); },
+    async postOrder(signed) { posts += 1; seenHash = orderHash(signed.order, { exchangeVersion }); throw new Error("response_lost"); },
+    async balanceAllowance() { return { ok: true, json: { balance: "100000000", allowances: { "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa": "100000000" } } }; },
+    async eventBySlug(slug) { return { ok: true, json: { markets: [{ slug, version: "v2", positionIds: ["123", "456"], clobTokenIds: '["789","999"]', outcomes: '["Up","Down"]', closed: true, umaResolutionStatus: "resolved", outcomePrices: '["0","1"]' }] } }; },
     async getOrder(id) {
       assert.equal(id, seenHash);
       return { ok: true, json: { id, side: "BUY", status: "CANCELED", maker_address: maker, asset_id: "123", size_matched: "8", associate_trades: ["fill-one"] } };
@@ -28,8 +30,8 @@ async function run() {
   venue.getBalance = async () => null;
   venue.getQuote = async () => ({ ok: true, price: 0.5, feeRate: 0.07, feeExponent: 1 });
   venue._sizeFromSignal = async () => ({ tokenId: "123", makerAmount: "5000000", takerAmount: "10000000", side: 0,
-    quote: { side: "UP", slug: "btc-updown-15m-1", sizeUsd: "5.00", price: 0.5, limitPrice: 0.5, shares: 10, feeUsd: "0.175", feeRate: 0.07, feeExponent: 1 } });
-  venue.resolvedOutcome = async () => ({ resolved: true, outcome: "DOWN" });
+    quote: { side: "UP", exchangeVersion, slug: "btc-updown-15m-1", sizeUsd: "5.00", price: 0.5, limitPrice: 0.5, shares: 10, feeUsd: "0.175", feeRate: 0.07, feeExponent: 1 } });
+  if (exchangeVersion === 2) venue.resolvedOutcome = async () => ({ resolved: true, outcome: "DOWN" });
   const options = { market: { bars: [], on() {}, start() {}, stop() {} }, live: venue };
   try {
     host = new ExecutionHost({ userDataDir: dir, engineOptions: options });
@@ -77,4 +79,4 @@ async function run() {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
-run().catch((error) => { console.error(error); process.exitCode = 1; });
+run().then(() => run(3)).catch((error) => { console.error(error); process.exitCode = 1; });

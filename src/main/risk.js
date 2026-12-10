@@ -167,6 +167,7 @@ class Risk {
     this.consecutiveLosses = 0;
     this.seriesLossUsd = 0;
     this.halted = false;
+    this.lotConfirmed = true;
   }
 
   /**

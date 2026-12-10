@@ -158,10 +158,9 @@
   font-weight: 600;
   margin: 3px 0 2px;
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
+.ag-cards.top .ag-card { padding-inline: 8px; }
 .ag-panel .pos {
   color: var(--pos);
 }

@@ -68,7 +68,10 @@ const { toCsv, dailyBreakdown } = require("./stats");
   const end = source.indexOf("\n  function ", start + 1);
   assert.ok(start >= 0 && end > start);
   const buttons = ["double", "fixed", "recover"].map((sizing) => {
-    const button = { dataset: { sizing }, on: false };
+    const button = { dataset: { sizing }, on: false, pressed: "false",
+      hasAttribute(name) { return name === "aria-pressed"; },
+      setAttribute(name, value) { if (name === "aria-pressed") this.pressed = value; },
+    };
     button.classList = { toggle(_name, value) { button.on = value; } };
     return button;
   });
@@ -85,6 +88,7 @@ const { toCsv, dailyBreakdown } = require("./stats");
     buttons: buttons.map((button) => ({ selector: "sizing", value: button.dataset.sizing, on: button.dataset.sizing === "fixed" })),
   });
   assert.deepStrictEqual(buttons.filter((button) => button.on).map((button) => button.dataset.sizing), ["fixed"], "language change preserves exactly one selected sizing mode");
+  assert.deepStrictEqual(buttons.map((button) => button.pressed), ["false", "true", "false"], "restored choices keep accessible pressed state in sync");
 }
 
 {
@@ -132,18 +136,19 @@ console.log("export + renderer tests ok");
 // A corrected historical close and a new execution source require a fresh series.
 {
   let candles = [];
+  let markers = [];
   let seeds = 0;
   const series = {
     setData(rows) {
       for (let i = 1; i < rows.length; i += 1) assert.ok(rows[i].time > rows[i - 1].time);
       candles = rows;
-      seeds += 1;
+      if (rows.length) seeds += 1;
     },
     update(row) {
       if (candles.length && row.time < candles.at(-1).time) throw new Error("Cannot update oldest data");
       candles.push(row);
     },
-    applyOptions() {}, setMarkers() {},
+    applyOptions() {}, setMarkers(rows) { markers = rows; },
     priceScale() { return { setVisibleRange() {}, applyOptions() {} }; },
   };
   const line = { setData() {}, applyOptions() {} };
@@ -152,11 +157,14 @@ console.log("export + renderer tests ok");
     window: {
       LightweightCharts: {
         ColorType: { Solid: "solid" }, CrosshairMode: { Normal: 0 },
-        createChart() { return { addCandlestickSeries: () => series, addLineSeries: () => line, timeScale: () => timeScale, applyOptions() {} }; },
+        createChart() { return { addCandlestickSeries: () => series, addLineSeries: () => line, timeScale: () => timeScale, applyOptions() {}, subscribeCrosshairMove() {} }; },
       },
       addEventListener() {},
     },
-    document: { documentElement: { getAttribute: () => "glass-dark" }, getElementById: (id) => id === "chart" ? {} : null, querySelector: () => null },
+    document: { documentElement: { getAttribute: () => "glass-dark", dataset: {} },
+      getElementById: (id) => id === "chart" ? { addEventListener() {}, append() {} } : null,
+      createElement: () => ({ setAttribute() {} }), querySelector: () => null },
+    localStorage: { getItem() {}, setItem() {} }, clearInterval,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     requestAnimationFrame: () => 1, cancelAnimationFrame() {}, Date, setTimeout,
   };
@@ -172,4 +180,18 @@ console.log("export + renderer tests ok");
   context.window.VesperaChart.reset();
   context.window.VesperaChart.render({ ...state, forming: bar(200, 102) });
   assert.strictEqual(candles.length, 2, "an already-closed forming candle is excluded");
+  const paper = { id: "confirmed", time: 200, side: "UP" };
+  const signal = { time: 200, side: "DOWN", virtual: true };
+  const withPaper = { ...state, paperChartEntries: [paper, { ...paper, id: "unplotted", time: 9900 }], markers: [signal] };
+  context.window.VesperaChart.render(withPaper);
+  assert.equal(markers.length, 2, "only plotted fills and existing signals draw");
+  assert.equal(markers[1].id, paper.id);
+  assert.equal(markers[1].shape, "arrowUp");
+  context.window.VesperaChart.setPaperTradesVisible(false);
+  assert.equal(markers.length, 1, "only Paper entries are hidden");
+  assert.equal(markers[0]._kind, "down");
+  context.window.VesperaChart.setPaperTradesVisible(true);
+  assert.equal(markers.length, 2, "toggle restores the same fill");
+  context.window.VesperaChart.render({ ...withPaper, serverStateMissing: true });
+  assert.equal(markers.length, 1, "missing server state does not draw local Paper entries");
 }

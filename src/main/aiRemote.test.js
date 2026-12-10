@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { ExecutionHost } = require("./executionHost");
+const { RemoteClient } = require("./remoteClient");
 const { ExecutionRouter } = require("./executionRouter");
 const { createService } = require("../server/service");
 
@@ -13,11 +14,16 @@ async function run() {
   let began;
   const started = new Promise((resolve) => { began = resolve; });
   const result = new Promise((resolve) => { finish = resolve; });
-  const request = async (url) => {
+  let caseName = "pending";
+  const request = async (url, _body, { signal }) => {
     if (url.endsWith("/models")) return { status: 200, text: async () => JSON.stringify({ data: [{ id: "fixture/mock", context_length: 100000, supported_parameters: ["structured_outputs", "response_format"], pricing: { prompt: "0.000001", completion: "0.000002" } }] }) };
     assert.ok(url.endsWith("/chat/completions"));
-    began();
-    await result;
+    if (caseName === "auth") return { status: 401, text: async () => "untrusted fixture details" };
+    if (caseName === "timeout") await new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    if (caseName === "slow") await new Promise((resolve) => setTimeout(resolve, 500));
+    if (caseName === "pending") { began(); await result; }
     return { status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify({ explanation: "Isolated recommendation", patch: { fastPeriod: 21 } }) } }], usage: { cost: 0.001, prompt_tokens: 200, completion_tokens: 30 } }) };
   };
   const options = () => ({ market: { bars: [], on() {}, start() {}, stop() {}, async loadHistory() {} }, live: { configure() {} }, aiRequest: request });
@@ -28,6 +34,7 @@ async function run() {
   try {
     await new Promise((resolve) => service.server.listen(0, "127.0.0.1", resolve));
     const setup = await router.dispatch("saveSetup", [{ name: "Advisory base" }]);
+    await router.dispatch("saveSetup", [{ id: setup.setup.id, name: "Advisory base", settings: { ...setup.setup.settings, fastPeriod: 22 } }]);
     await router.configure({ url: `http://127.0.0.1:${service.server.address().port}`, token });
     assert.equal((await router.switchMode("server")).ok, true);
     await router.dispatch("aiConfigure", [{ provider: "openrouter", model: "fixture/mock", key: "isolated-key", enabled: true, dailyBudgetUsd: 1, maxRequestUsd: 0.1 }]);
@@ -43,7 +50,24 @@ async function run() {
     assert.equal(proposed.ok, true);
     assert.equal(service.host.engine.settings.fastPeriod, 20, "advice never applies itself");
     assert.ok(!JSON.stringify(await router.dispatch("aiStatus")).includes("isolated-key"));
-    console.log("AI HTTP Stop responsiveness and no-application tests ok");
+    router.clientFactory = (value) => new RemoteClient({ ...value, timeoutMs: 250 });
+    service.server.timeout = 250;
+    const target = { id: setup.setup.id, version: 2 };
+    await router.dispatch("aiConfigure", [{ timeoutMs: 1000 }]);
+    let clock = Date.now() + 10001;
+    service.host.aiAdvisor.now = () => clock;
+    caseName = "auth";
+    await assert.rejects(router.dispatch("aiRecommend", [target]), { code: "ai_provider_auth_failed", message: "ai_provider_auth_failed" });
+    caseName = "timeout";
+    clock += 10001;
+    await assert.rejects(router.dispatch("aiRecommend", [target]), { code: "ai_timeout" });
+    caseName = "slow";
+    clock += 10001;
+    assert.equal((await router.dispatch("aiRecommend", [target])).ok, true);
+    const status = await router.dispatch("aiStatus");
+    assert.equal(status.recommendations.at(-1).setupRef.version, 2);
+    assert.deepEqual(status.recommendations.slice(-3).map(row => row.error || null), ["ai_provider_auth_failed", "ai_timeout", null]);
+    console.log("AI HTTP Stop responsiveness, provider failure recovery, transport deadline and no-application tests ok");
   } finally {
     finish?.(); router.dispose(); await service.close(); fs.rmSync(root, { recursive: true, force: true });
   }

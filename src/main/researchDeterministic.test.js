@@ -55,11 +55,22 @@ async function run() {
     assert.deepEqual(books[0].stats.pnl, books[1].stats.pnl);
     await host.call("stopPaperRun", [{ id: started.runs[0].id }]);
     assert.equal((await host.call("researchStatus")).runs.find((book) => book.id === started.runs[1].id).running, true);
+    const chart = host.engine.snapshot().paperChartEntries;
+    assert(chart.length >= 2);
+    assert(chart.every((e) => started.runs.some((run) => run.id === e.runId)), "Backtest trades never enter the Paper chart");
+    assert.equal(new Set(chart.map((e) => e.id)).size, chart.length);
+    const stopped = chart.find((e) => e.runId === books[0].id);
+    assert(stopped.run.endedAt >= stopped.run.startedAt);
+    assert.equal(stopped.run.pnl, books[0].stats.pnl);
+    assert.deepEqual(host.research.chartEntries("ETHUSDT", "15m"), []);
+    assert.deepEqual(host.research.chartEntries("BTCUSDT", "1m"), []);
     const restored = new ResearchRunner({ root: path.join(root, "research"), engine: host.engine, setupStore: host.setupStore, marketFactory: makeMarket });
     try {
       const saved = restored.researchStatus().runs.find((book) => book.id === books[0].id);
       assert.equal(saved.stats.pnl, books[0].stats.pnl);
       assert.equal(saved.balance, books[0].balance);
+      const restoredEntry = restored.chartEntries("BTCUSDT", "15m").find((e) => e.id === stopped.id);
+      assert.deepEqual(restoredEntry, stopped);
       const state = structuredClone(restored.store.value);
       state.runs.find((book) => book.mode === "paper").paperState.balance = "not-a-number";
       assert.throws(() => restored.store.save(state), /research_store_corrupt/);

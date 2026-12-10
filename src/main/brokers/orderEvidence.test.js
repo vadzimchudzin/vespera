@@ -36,6 +36,35 @@ async function run() {
     [{ fee_rate_bps: "30" }, "order_fee_schedule_mismatch"], [{ size: "5000000" }, "trade_evidence_incomplete"],
   ]) assert.equal((await inspectOrder(client({ async getTrade(id) { return { ok: true, json: [{ ...trades.find((t) => t.id === id), ...change }] }; } }), pending, maker)).reason, reason);
 
+  // Resting GTC order hit by someone else: we are the MAKER of the trade. The trade's
+  // own side/asset/size/price belong to the taker (here: buying the opposite outcome).
+  const resting = { side: "UP", prepared: { orderId: hash, maker, tokenId: "123", slug: "btc-updown-5m-1", sizeUsd: "4", limitPrice: 0.42, feeRate: 0.07, feeExponent: 1 } };
+  const restOrder = { id: hash, maker_address: maker, asset_id: "123", side: "BUY", status: "CANCELED", size_matched: "6", original_size: "9.52", associate_trades: ["m1"] };
+  const makerTrade = { id: "m1", taker_order_id: "0x" + "b".repeat(64), asset_id: "456", side: "BUY", trader_side: "MAKER", status: "CONFIRMED", size: "6", price: "0.58", fee_rate_bps: "700",
+    maker_orders: [{ order_id: hash, maker_address: maker, asset_id: "123", side: "BUY", matched_amount: "6", price: "0.42", fee_rate_bps: "0" }] };
+  const restClient = (trade, ord = restOrder) => ({ async getOrder() { return { ok: true, json: ord }; }, async getTrade() { return { ok: true, json: [trade] }; } });
+  const made = await inspectOrder(restClient(makerTrade), resting, maker);
+  assert.equal(made.ok, true, `maker fill must reconcile, got ${made.reason}`);
+  assert.equal(made.order.shares, 6);
+  assert.equal(made.order.sizeUsd, "2.520000");
+  assert.equal(made.order.price, 0.42);
+  assert.equal(made.order.feeUsd, "0.00000", "makers pay no taker fee");
+  assert.equal(made.order.partial, true);
+  for (const change of [{ asset_id: "999" }, { side: "SELL" }, { order_id: "0x" + "c".repeat(64) }, { maker_address: "0x" + "2".repeat(40) }]) {
+    const bad = { ...makerTrade, maker_orders: [{ ...makerTrade.maker_orders[0], ...change }] };
+    assert.equal((await inspectOrder(restClient(bad), resting, maker)).reason, "trade_identity_mismatch", JSON.stringify(change));
+  }
+  assert.equal((await inspectOrder(restClient({ ...makerTrade, maker_orders: [{ ...makerTrade.maker_orders[0], price: "0.5" }] }), resting, maker)).reason, "trade_amount_invalid");
+  assert.equal((await inspectOrder(restClient({ ...makerTrade, trader_side: "" }), resting, maker)).reason, "trade_identity_mismatch");
+  // Part crossed at post (taker), the rest filled from the book (maker).
+  const takerPart = { id: "x1", taker_order_id: hash, asset_id: "123", side: "BUY", trader_side: "TAKER", status: "CONFIRMED", size: "2", price: "0.41", fee_rate_bps: "700" };
+  const mixed = { async getOrder() { return { ok: true, json: { ...restOrder, size_matched: "8", associate_trades: ["x1", "m1"] } }; },
+    async getTrade(id) { return { ok: true, json: [id === "x1" ? takerPart : makerTrade] }; } };
+  const both = await inspectOrder(mixed, resting, maker);
+  assert.equal(both.ok, true, both.reason);
+  assert.equal(both.order.shares, 8);
+  assert.equal(both.order.sizeUsd, "3.340000");
+
   const requests = [];
   const clob = new ClobClient({ apiKey: "test", apiSecret: "cw==", apiPassphrase: "test", walletAddress: maker,
     request: async (url) => { requests.push(url); return { ok: true, json: {} }; } });
@@ -59,7 +88,7 @@ async function run() {
 
   let posts = 0;
   const venue = new PolymarketAdapter({ privateKey: key, walletAddress: signer, apiKey: "test", apiSecret: "cw==", apiPassphrase: "test", client: {
-    configure() {}, async postOrder() { posts += 1; return { ok: true, status: 200, json: { orderID: hash } }; },
+    configure() {}, async getOrderBook() { return {ok:true,json:{market:"test-market",asset_id:"123",neg_risk:false}}; }, async clobMarketInfo() { return {ok:true,json:{v:"v1",c:"test-market",t:[{t:"123"}]}}; }, async postOrder() { posts += 1; return { ok: true, status: 200, json: { orderID: hash } }; },
   } });
   await assert.rejects(venue.marketBuy({ tokenId: "123", makerAmount: "5000000", takerAmount: "10000000", side: 0,
     onPrepared: async (evidence) => { assert.match(evidence.orderId, /^0x[a-f0-9]{64}$/); throw new Error("disk_failure"); } }), /disk_failure/);

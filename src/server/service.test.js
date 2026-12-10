@@ -298,6 +298,13 @@ test("venue-down pauses preserve restart intent; permanent stops clear it", asyn
   await request(ctx.root, "/v1/command", { method: "POST", body: { deviceId: DEVICE, requestId: "start-events", method: "start", args: [] } });
   ctx.hosts[0].emit({ type: "status", payload: "paused", state: { status: "paused", pauseReason: "venue_down: temporary outage" } });
   assert.equal(ctx.service.owner.desiredRunning, true);
+  // waiting for the final result of a trade ends by itself too: the engine goes on after it
+  ctx.hosts[0].emit({ type: "status", payload: "paused", state: { status: "paused", pauseReason: "final_settlement_pending: waiting for Polymarket resolution" } });
+  assert.equal(ctx.service.owner.desiredRunning, true);
+  ctx.hosts[0].emit({ type: "status", payload: "paused", state: { status: "paused", pauseReason: "final_settlement_failed: polymarket_outcome_unavailable" } });
+  assert.equal(ctx.service.owner.desiredRunning, false);
+  await request(ctx.root, "/v1/command", { method: "POST", body: { deviceId: DEVICE, requestId: "start-events-2", method: "start", args: [] } });
+  assert.equal(ctx.service.owner.desiredRunning, true);
   ctx.hosts[0].emit({ type: "status", payload: "paused", state: { status: "paused", pauseReason: "geoblocked" } });
   assert.equal(ctx.service.owner.desiredRunning, false);
 });
@@ -518,4 +525,115 @@ test("start() binds to configured address and constructs a real ExecutionHost fr
   const snapshot = await snapshotResponse.json();
   assert.equal(snapshot.state.mode, "paper");
   assert.equal(snapshot.execution.owner, "server");
+});
+
+test("heartbeat is answered while a slow command is still running", async (t) => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "vespera-service-"));
+  tempDirs.push(userDataDir);
+  let host;
+  const service = createService({
+    userDataDir, token: TOKEN,
+    hostFactory: ({ onEvent }) => {
+      host = fakeHost();
+      host.listener = onEvent;
+      const call = host.call.bind(host);
+      host.call = async (method, args) => {
+        if (method === "start") await new Promise((resolve) => setTimeout(resolve, 1500));
+        return call(method, args);
+      };
+      return host;
+    },
+  });
+  service.server.listen(0, "127.0.0.1");
+  await new Promise((resolve, reject) => { service.server.once("listening", resolve); service.server.once("error", reject); });
+  const root = `http://127.0.0.1:${service.server.address().port}`;
+  t.after(() => service.close());
+  await activate(root);
+  const running = request(root, "/v1/command", { method: "POST", body: { deviceId: DEVICE, requestId: "slow-start", method: "start", args: [] } });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const began = Date.now();
+  const heartbeat = await request(root, "/v1/heartbeat", { method: "POST", body: { deviceId: DEVICE } });
+  assert.equal(heartbeat.body.connected, true);
+  assert.ok(Date.now() - began < 1000, `heartbeat waited ${Date.now() - began} ms behind the start command`);
+  assert.equal((await running).status, 200);
+});
+
+test("a restarted server-owned Auto session reports its wallet, never the restored paper book", async (t) => {
+  // The customer tested in Paper (virtual $1005.13), then moved to Auto on the server. After every restart of the server the
+  // window and Telegram showed the demo $1005.13 as his balance until the first settlement; the wallet was only read then.
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "vespera-wallet-"));
+  tempDirs.push(rootDir);
+  const reads = { balance: 0 };
+  const wallet = () => ({
+    market: { bars: [], on() {}, start() {}, stop() {}, async loadHistory() {} },
+    live: { configure() {}, async ping() { return { ok: true }; }, async getBalance() { reads.balance += 1; return "85.56"; } },
+  });
+  const source = new ExecutionHost({ userDataDir: path.join(rootDir, "desktop"), engineOptions: wallet() });
+  source.engine.resetPaper("1005.13");
+  source.engine.settings.mode = "auto";
+  source.engine.settings.dryRun = false;
+  const bundle = source.exportBundle();
+  source.dispose();
+
+  const serverDir = path.join(rootDir, "server");
+  const open = async () => {
+    const host = new ExecutionHost({ userDataDir: serverDir, direct: true, engineOptions: wallet() });
+    const service = createService({ userDataDir: serverDir, token: TOKEN, host });
+    service.server.listen(0, "127.0.0.1");
+    await new Promise((resolve, reject) => { service.server.once("listening", resolve); service.server.once("error", reject); });
+    return { host, service, root: `http://127.0.0.1:${service.server.address().port}` };
+  };
+  const reported = async (root) => (await request(root, "/v1/snapshot")).body.state;
+  const settled = async (host) => {
+    for (let i = 0; i < 100 && !(host.engine.liveBalance.ok && host.engine.liveBalance.source === "live"); i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+
+  const first = await open();
+  t.after(() => first.service.close());
+  assert.equal((await request(first.root, "/v1/register", { method: "POST", body: { deviceId: DEVICE, requestId: "wallet-register" } })).status, 200);
+  assert.equal((await request(first.root, "/v1/activate", { method: "POST", body: { deviceId: DEVICE, requestId: "wallet-activate", bundle } })).status, 200);
+  let state = await reported(first.root);
+  assert.equal(state.mode, "auto");
+  assert.equal(state.paper.balance, "1005.13", "the virtual book came across with the handoff");
+  assert.equal(state.liveBalance.source, "live", "…and is not the wallet figure");
+  await settled(first.host);
+  state = await reported(first.root);
+  assert.deepEqual([state.liveBalance.ok, state.liveBalance.value, state.liveBalance.source], [true, "85.56", "live"], "the window asks, the wallet is read");
+  assert.equal(state.paper.balance, "1005.13");
+
+  // the server is restarted (an update): nobody has asked for anything yet, and the wallet is read as the chart warms up
+  await first.service.close();
+  const before = reads.balance;
+  const second = await open();
+  t.after(() => second.service.close());
+  assert.equal(second.service.owner.owner, "server");
+  assert.equal(second.host.engine.paper.balance.toFixed(2), "1005.13", "the paper book survived the restart");
+  await settled(second.host);
+  assert.ok(reads.balance > before, "the server reads the wallet by itself after a restart");
+  state = await reported(second.root);
+  assert.deepEqual([state.liveBalance.ok, state.liveBalance.value, state.liveBalance.source], [true, "85.56", "live"]);
+});
+
+test("pending order inspection returns the public confirmation hash without exposing keys", async (t) => {
+  const ctx = await setup();
+  t.after(() => ctx.service.close());
+  await activate(ctx.root);
+  const orderId = `0x${"a".repeat(64)}`;
+  const privateKey = `0x${"b".repeat(64)}`;
+  const host = ctx.service.host;
+  host.engine = { settings: { privateKey } };
+  let current = { ok: true, kind: "canceled_unfilled", evidence: { orderId, privateKey }, message: `hash=${orderId} key=${privateKey}` };
+  const original = host.call.bind(host);
+  host.call = (method, args) => method === "inspectPendingOrder" ? current : original(method, args);
+  const inspect = async (requestId) => (await request(ctx.root, "/v1/command", { method: "POST", body: { deviceId: DEVICE, requestId, method: "inspectPendingOrder" } })).body;
+  const canceled = await inspect("inspect-canceled");
+  assert.equal(canceled.evidence.orderId, orderId);
+  assert.equal(canceled.evidence.privateKey, undefined);
+  assert.equal(canceled.message, "hash=[redacted-key] key=[redacted]");
+  current = { ok: true, kind: "filled", evidence: { orderId }, order: { orderId } };
+  const filled = await inspect("inspect-filled");
+  assert.equal(filled.evidence.orderId, orderId);
+  assert.equal(filled.order.orderId, orderId);
+  current = { ok: true, kind: "canceled_unfilled", evidence: { orderId: privateKey } };
+  assert.equal((await inspect("inspect-known-key")).evidence.orderId, "[redacted]");
 });

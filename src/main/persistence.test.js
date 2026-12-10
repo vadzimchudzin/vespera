@@ -297,7 +297,7 @@ async function run() {
     const stepBefore = engine.risk.step;
     await engine.onBarClose(bars[219]);
     assert(!engine.paper.openBet, "no bet without balance");
-    assert(engine.markers.length === 0, "rejected order draws no arrow");
+    assert(engine.snapshot().paperChartEntries.length === 0, "rejected order draws no Paper arrow");
     assert(engine.risk.step === stepBefore, "rejected order does not move the martingale");
     const logged = engine.journal.entries.some(
       (e) => e.type === "order_error" && /insufficient_balance/.test(e.message)
@@ -322,11 +322,12 @@ async function run() {
     engine.market.bars = bars.slice(0, 220);
     await engine.onBarClose(bars[219]);
     assert(engine.paper.openBet, "paper bet opened");
-    assert(engine.markers.length === 1, `exactly one arrow, got ${engine.markers.length}`);
+    const entries = engine.snapshot().paperChartEntries;
+    assert(entries.length === 1, `exactly one Paper arrow, got ${entries.length}`);
     const interval = 900_000;
     assert(
-      engine.markers[0].time === Math.floor((bars[219].openTs + interval) / 1000),
-      "arrow sits on the entry candle S+1"
+      entries[0].time === Math.floor(engine.paper.openBet.placedAt / interval) * interval / 1000,
+      "arrow sits on the candle containing the confirmed fill"
     );
   }
 

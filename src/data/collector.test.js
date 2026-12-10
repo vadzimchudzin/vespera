@@ -149,6 +149,19 @@ async function storeTests() {
     const report = await checkDay({ dir, day: "2026-11-04", now: T0 + HOUR });
     assert.deepStrictEqual([report.ok, report.problems], [true, []]);
 
+    // A corrupted committed manifest is quarantined. Reindex intact chunks without rewriting their contents.
+    const corrupt = path.join(ddir, "manifest.json");
+    fs.writeFileSync(corrupt, "{");
+    const reopened = await new Store({ dir }).open();
+    await reopened.close();
+    const quarantine = fs.readdirSync(ddir).find((n) => n.startsWith("manifest.json.bad-"));
+    assert.strictEqual(fs.readFileSync(path.join(ddir, quarantine), "utf8"), "{");
+    const reindexed = manifest(dir, "2026-11-04");
+    for (const [name, row] of Object.entries(m.files)) {
+      assert.strictEqual(reindexed.files[name].sha256, row.sha256);
+      assert.strictEqual(reindexed.files[name].lines, row.lines);
+    }
+
     // damage: a flipped byte, a missing file, a file the manifest does not know
     const f = path.join(ddir, "chainlink-16.jsonl.br"), buf = fs.readFileSync(f);
     buf[Math.floor(buf.length / 2)] ^= 0xff;
@@ -516,10 +529,40 @@ function rebuildTests() {
   assert.strictEqual(rebuild({ asset: "btc", rule: "unknown", start, end }, idx, []).ours, null);
 }
 
+function positionIdTests() {
+  const { exact } = require("../../evidence/gamma-public.json");
+  for (const [slug, version] of [["bitcoin-up-or-down-october-7-2026-12am-et", 2], ["btc-updown-1h-1796850000", 3]]) {
+    const { json: ev, status } = exact[slug];
+    assert.strictEqual(status, 200);
+    const m = ev.markets[0], labels = JSON.parse(m.outcomes);
+    const tokens = version === 3 ? m.positionIds : JSON.parse(m.clobTokenIds);
+    const c = new Windows({});
+    c._take(ev, { asset: "btc", tf: "1h", slug: "btc-up-or-down-hourly" });
+    const row = c.windows.get(slug);
+    assert.strictEqual(row.exchangeVersion, version);
+    assert.deepStrictEqual([row.up, row.down], [tokens[labels.indexOf("Up")], tokens[labels.indexOf("Down")]]);
+    assert.deepStrictEqual([...c.tokens(row.start)].sort(), tokens.slice().sort());
+  }
+  const rows = [];
+  const windows = new Windows({ onWindow: (w) => rows.push(w) });
+  const series = { asset: "btc", tf: "5m", slug: "btc-up-or-down-5m" };
+  const m = { id: 1, version: "v1", outcomes: '["Down","Up"]', clobTokenIds: '["11","10"]',
+    eventStartTime: iso(T0), endDate: iso(T0 + 5 * MIN) };
+  const ev = { id: 1, slug: "same-window", markets: [m] };
+  windows._take(ev, series);
+  m.version = "v2";
+  m.positionIds = ["21", "20"];
+  windows._take(ev, series);
+  assert.deepStrictEqual(rows.map((w) => [w.up, w.down, w.exchangeVersion]), [["10", "11", 2], ["20", "21", 3]]);
+  m.positionIds = ["21", "21"];
+  assert.strictEqual(windowOf(ev, series), null, "invalid v2 positions do not fall back to legacy IDs");
+}
+
 async function main() {
   await storeTests();
   await socketTests();
   await windowTests();
+  positionIdTests();
   await collectorTests();
   await shardTests();
   await filledGapTests();

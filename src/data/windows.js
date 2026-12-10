@@ -1,5 +1,7 @@
 "use strict";
 
+const { normalizeRound } = require("../main/brokers/polymarketMarkets");
+
 /* The crypto Up/Down windows on Polymarket, from Gamma: one series per asset and duration (btc-up-or-down-15m,
  * bitcoin… for some), the current and next windows of each series, their market data (tokens, fee schedule, tick,
  * minimum size, rewards, the resolution rule and source, priceToBeat/finalPrice) and, once a window is over, the
@@ -61,7 +63,7 @@ function officialOutcome(m, iu, idn) {
 function windowOf(ev, series) {
   const m = ev && Array.isArray(ev.markets) ? ev.markets[0] : null;
   if (!m || !ev.slug) return null;
-  const outcomes = list(m.outcomes).map((o) => String(o).toLowerCase()), toks = list(m.clobTokenIds).map(String);
+  const outcomes = list(m.outcomes).map((o) => String(o).toLowerCase()), toks = m.version === "v2" ? normalizeRound(m, ev.slug)?.tokenIds || [] : list(m.clobTokenIds).map(String);
   const iu = outcomes.indexOf("up"), idn = outcomes.indexOf("down");
   if (iu < 0 || idn < 0 || toks.length !== 2 || toks.some((t) => !/^\d+$/.test(t))) return null;
   const start = Date.parse(m.eventStartTime || ev.startTime || ""), end = Date.parse(m.endDate || ev.endDate || "");
@@ -70,6 +72,7 @@ function windowOf(ev, series) {
   return {
     slug: String(ev.slug), asset: series.asset, tf: series.tf, series: series.slug, eventId: String(ev.id), marketId: String(m.id), conditionId: String(m.conditionId || ""),
     question: String(m.question || ev.title || "").slice(0, 200), up: toks[iu], down: toks[idn], start, end, rule: ruleOf(m, ev, series.tf),
+    ...(m.version === "v1" || m.version === "v2" ? { exchangeVersion: m.version === "v2" ? 3 : 2 } : {}),
     resolutionSource: m.resolutionSource || ev.resolutionSource || null,
     fee: m.feeSchedule || null, feeType: m.feeType ?? null, feesEnabled: m.feesEnabled ?? null, makerBaseFee: num(m.makerBaseFee), takerBaseFee: num(m.takerBaseFee),
     makerRebatesFeeShareBps: num(m.makerRebatesFeeShareBps), tick: num(m.orderPriceMinTickSize), minSize: num(m.orderMinSize),
@@ -82,7 +85,7 @@ function windowOf(ev, series) {
 }
 
 // The fields whose change is worth a new meta line.
-const signature = (w) => JSON.stringify([w.ptb, w.fin, w.closed, w.outcome, w.accepting, w.fee, w.rewards, w.tick, w.minSize, w.uma, w.rule]);
+const signature = (w) => JSON.stringify([w.up, w.down, w.exchangeVersion, w.ptb, w.fin, w.closed, w.outcome, w.accepting, w.fee, w.rewards, w.tick, w.minSize, w.uma, w.rule]);
 
 class Windows {
   constructor({ fetchJson, now = Date.now, assets = ASSETS, tfs = TFS, onWindow = () => {}, onSeries = () => {}, onError = () => {}, concurrency = 4 }) {

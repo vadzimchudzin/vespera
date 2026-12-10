@@ -1,7 +1,7 @@
 "use strict";
 
 const https = require("https");
-const { INTERVAL_MS, HISTORY_BARS } = require("./markets");
+const { INTERVAL_MS, HISTORY_BARS, RESEARCH_HISTORY_BARS } = require("./markets");
 
 let WebSocketImpl = null;
 try {
@@ -58,12 +58,17 @@ function wsUrl(host, symbol, timeframe) {
   return `${host}/stream?streams=${s}@kline_${tf}/${s}@aggTrade`;
 }
 
+// Binance.com streams only. A Binance.US stream used to sit in this rotation: one dropped Binance.com socket
+// moved the feed onto another exchange and kept it there, which refused real-money Start and paused a running
+// series with feed_source_not_binance_com. Without any Binance.com stream, closed candles still arrive from the
+// REST history every 15 seconds, so there is no reason to stream another exchange's candles.
 const WS_HOSTS = [
   "wss://data-stream.binance.vision",
   "wss://stream.binance.com:443",
-  "wss://stream.binance.us:9443",
   "wss://stream.binance.com:9443",
 ];
+// A transient timeout on both Binance.com REST hosts is retried once before the flagged Binance.US fallback.
+const BINANCE_COM_REST_PASSES = 2;
 
 function clampRefreshMs(value) {
   const n = Number(value);
@@ -86,6 +91,7 @@ class MarketData {
     this.ws = null;
     this._busy = false;
     this._wsIndex = 0;
+    this._wsFailures = 0;
     this._lastTickEmit = 0;
     this._wanted = false;
     this._reconnectTimer = null;
@@ -176,19 +182,21 @@ class MarketData {
     return this.bars;
   }
 
-  async _fetchKlinesPage(limit, endTime, symbol = this.symbol, timeframe = this.timeframe) {
+  async _fetchKlinesPage(limit, endTime, symbol, timeframe, exchange = null) {
     let raw;
     let lastErr;
     const cap = Math.min(1000, Math.max(1, limit));
-    for (const host of KLINE_HOSTS) {
+    const com = KLINE_HOSTS.filter((host) => !OTHER_EXCHANGE.test(host));
+    const other = KLINE_HOSTS.filter((host) => OTHER_EXCHANGE.test(host));
+    const order = [];
+    if (exchange !== "us") for (let pass = 0; pass < BINANCE_COM_REST_PASSES; pass += 1) order.push(...com);
+    if (exchange !== "com") order.push(...other);
+    for (const host of order) {
       let url = `${host}/api/v3/klines?symbol=${symbol}&interval=${timeframe}&limit=${cap}`;
-      if (endTime) url += `&endTime=${endTime}`;
+      if (endTime != null) url += `&endTime=${endTime}`;
       try {
         raw = await this.fetchJson(url);
-        if (Array.isArray(raw)) {
-          this.feed.rest = host;
-          return raw;
-        }
+        if (Array.isArray(raw)) return { raw, host };
         lastErr = new Error(`klines_not_array from ${host}`);
       } catch (err) {
         lastErr = err;
@@ -197,18 +205,29 @@ class MarketData {
     throw lastErr || new Error("klines_failed");
   }
 
-  async loadHistory(limit = HISTORY_BARS, { emitHistory = true } = {}) {
-    const want = Math.min(HISTORY_BARS, Math.max(200, Number(limit) || HISTORY_BARS));
+  async loadHistory(limit = HISTORY_BARS, { emitHistory = true, beforeTs = null } = {}) {
+    const dated = beforeTs != null;
+    const want = !dated
+      ? Math.min(HISTORY_BARS, Math.max(200, Number(limit) || HISTORY_BARS))
+      : Math.min(RESEARCH_HISTORY_BARS, Math.max(1, Math.trunc(Number(limit)) || HISTORY_BARS));
     const generation = this._lifecycleGeneration;
-    const request = ++this._historyRequest;
+    const request = dated ? null : ++this._historyRequest;
     const symbol = this.symbol;
     const timeframe = this.timeframe;
     let pages = [];
-    let endTime = null;
+    let endTime = dated ? beforeTs - 1 : null;
+    let exchange = null;
     while (pages.length < want) {
       const remaining = want - pages.length;
-      const raw = await this._fetchKlinesPage(remaining, endTime, symbol, timeframe);
-      if (generation !== this._lifecycleGeneration || request !== this._historyRequest) return this.bars;
+      const { raw, host } = await this._fetchKlinesPage(remaining, endTime, symbol, timeframe, exchange);
+      if (dated) {
+        if (generation !== this._lifecycleGeneration) throw new Error("historical_request_superseded");
+        // A date-bounded replay must not splice two exchanges or change the chart feed.
+        exchange = OTHER_EXCHANGE.test(host) ? "us" : "com";
+      } else {
+        if (generation !== this._lifecycleGeneration || request !== this._historyRequest) return this.bars;
+        this.feed.rest = host;
+      }
       if (!Array.isArray(raw) || !raw.length) break;
       pages = raw.concat(pages);
       if (raw.length < Math.min(1000, remaining)) break;
@@ -228,6 +247,7 @@ class MarketData {
     unique.sort((a, b) => Number(a[0]) - Number(b[0]));
     const raw = unique.slice(-want);
     const history = new Map(parseKlines(raw).map((bar) => [bar.openTs, bar]));
+    if (dated) return [...history.values()].filter((bar) => bar.closeTs < beforeTs && bar.closeTs < Date.now());
     for (const bar of this.bars) if (!history.has(bar.openTs)) history.set(bar.openTs, bar);
     for (const [openTs, bar] of this._wsClosedBars) history.set(openTs, bar);
     const interval = INTERVAL_MS[timeframe] || 900_000;
@@ -265,6 +285,7 @@ class MarketData {
         if (staleWs) {
           this._safeClose(this.ws);
           this.ws = null;
+          this.feed.ws = null;
           this._emitHealth("reconnecting", { reason: "stale" });
         }
         const prevTs = this.bars.length ? this.bars[this.bars.length - 1].openTs : null;
@@ -399,6 +420,7 @@ class MarketData {
       if (this._wsConnectTimer) clearTimeout(this._wsConnectTimer);
       this._wsConnectTimer = null;
       this._lastWsAt = Date.now();
+      this._wsFailures = 0;
       this.feed.ws = host;
       this._emitHealth("connected", { host });
     });
@@ -428,6 +450,7 @@ class MarketData {
         this._pingTimer = null;
       }
       if (this.ws === ws) this.ws = null;
+      if (this.feed.ws === host) this.feed.ws = null;
       this._emitHealth("reconnecting", { host, reason: "close" });
       this._scheduleReconnect();
     });
@@ -435,6 +458,7 @@ class MarketData {
       if (this._wsGeneration !== generation || this.ws !== ws) return;
       this._safeClose(ws);
       this.ws = null;
+      if (this.feed.ws === host) this.feed.ws = null;
       if (this._wsConnectTimer) {
         clearTimeout(this._wsConnectTimer);
         this._wsConnectTimer = null;
@@ -450,8 +474,10 @@ class MarketData {
 
   _scheduleReconnect() {
     if (!this._wanted || this._reconnectTimer) return;
-    this._wsIndex += 1;
-    const delay = Math.min(15_000, 800 * Math.pow(1.6, Math.min(this._wsIndex, 8)));
+    this._wsIndex = (this._wsIndex + 1) % WS_HOSTS.length;
+    this._wsFailures += 1;
+    // Backoff follows failures since the last good connection, not every reconnect since launch.
+    const delay = Math.min(15_000, 800 * Math.pow(1.6, Math.min(this._wsFailures, 8)));
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
       this._openWs();

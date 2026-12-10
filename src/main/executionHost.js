@@ -66,9 +66,11 @@ class ExecutionHost {
       root: path.join(userDataDir, "research"),
       setupStore: this.setupStore,
       engine: this.engine,
-      onEvent: (event) => this.onEvent(event),
+      onEvent: (event) => this.onEvent(event.type === "research_update" || event.type === "research_error"
+        ? { ...event, state: this.engine.snapshot() } : event),
       marketFactory: engineOptions.researchMarketFactory,
     });
+    this._bindChartResearch();
     this.aiAdvisor = new AIAdvisor({
       root: userDataDir,
       setupStore: this.setupStore,
@@ -117,6 +119,7 @@ class ExecutionHost {
       this.research.engine = this.engine;
       this.research.setupStore = this.setupStore;
       this.research.disposed = false;
+      this._bindChartResearch();
     }
     if (this.agents) this.agents.disposed = false;
     if (this.aiAdvisor) {
@@ -129,6 +132,10 @@ class ExecutionHost {
       this.onEvent(safe);
       try { this.telegramBot?.enqueueEvent(evt); } catch { /* Telegram delivery is isolated from execution */ }
     });
+  }
+
+  _bindChartResearch() {
+    this.engine.researchChartEntries = (symbol, timeframe) => this.research.chartEntries(symbol, timeframe);
   }
 
   _recoverSetupActivation() {
@@ -315,11 +322,18 @@ class ExecutionHost {
       return { ok: false, reason: "setup_activation_recovery_pending", state: e.snapshot() };
     }
     switch (method) {
-      case "snapshot": return e.snapshot();
+      case "snapshot":
+        // whoever asks for the state also gets the wallet balance kept current (Auto only, throttled, never waited for)
+        e.touchLiveBalance();
+        return e.snapshot();
       case "researchStatus": return this.research.researchStatus();
       case "runBacktest": return this.research.runBacktest(args[0] || {});
       case "startPaperRuns": return this.research.startPaperRuns(args[0] || {});
-      case "stopPaperRun": return this.research.stopPaperRun(args[0] || {});
+      case "stopPaperRun": {
+        const result = await this.research.stopPaperRun(args[0] || {});
+        this.onEvent({ type: "research_update", payload: result.run, state: e.snapshot() });
+        return result;
+      }
       case "researchReport": return this.research.researchReport(args[0] || {});
       case "exportResearch": return this.research.exportResearch(args[0] || {});
       case "aiStatus": return this.aiAdvisor.status();
@@ -329,16 +343,39 @@ class ExecutionHost {
       case "aiCreateSetup": return this.aiAdvisor.createSetup(args[0] || {});
       case "aiBacktest": return this.aiAdvisor.backtest(args[0] || {});
       case "aiLocalPull": return this.aiAdvisor.localPull(args[0] || {}).catch((error) => ({ ok: false, reason: /^ai_[a-z0-9_]+$/.test(error?.code || "") ? error.code : "ai_provider_unavailable" }));
-      case "warmChart": return e.warmChart();
+      case "warmChart":
+        // the server warms its chart when it comes up: the first wallet reading goes out with it
+        e.touchLiveBalance();
+        return e.warmChart();
       case "start": return this._activationRecoveryPending
         ? { ok: false, reason: "setup_activation_recovery_pending", state: e.snapshot() }
         : e.start(args[0] || {});
       case "stop": e.stop(); return e.snapshot();
       case "inspectPendingOrder": {
+        const pending = e.journal.pendingOrder();
         const result = await e.inspectPendingOrder();
-        return { ...result, clientOrderId: e.journal.pendingOrder()?.clientOrderId || null };
+        if (e.journal.pendingOrder() !== pending) return { ok: false, reason: "pending_order_changed" };
+        return { ...result, clientOrderId: pending?.clientOrderId || null };
       }
       case "resolvePendingOrder": return e.resolvePendingOrder(args[0] || {});
+      case "reconcilePendingOrder": {
+        // One tap from Telegram: book the order only when the venue's confirmed trades prove the fill.
+        const pending = e.journal.pendingOrder();
+        if (!pending) return { ok: false, reason: "no_pending_order" };
+        const inspected = await e.inspectPendingOrder();
+        if (!inspected?.ok || !["filled", "sold"].includes(inspected.kind) || !inspected.evidence?.orderId) {
+          return { ok: false, reason: inspected?.reason || inspected?.kind || "inspection_failed", clientOrderId: pending.clientOrderId };
+        }
+        const resolved = await e.resolvePendingOrder({ clientOrderId: pending.clientOrderId, orderId: inspected.evidence.orderId, confirm: true });
+        // A round that closed long ago settles now instead of on the next candle.
+        const roundBar = e.liveBet && (e.market?.bars || []).find((bar) => bar.closeTs === e.liveBet.roundCloseTs);
+        if (resolved?.ok && roundBar) {
+          e._settleIfOpen(roundBar);
+          e.expediteFinalReconciliation();
+          return { ...resolved, state: e.snapshot(), kind: inspected.kind, fill: inspected.order || inspected.sale || null, clientOrderId: pending.clientOrderId };
+        }
+        return { ...resolved, kind: inspected.kind, fill: inspected.order || inspected.sale || null, clientOrderId: pending.clientOrderId };
+      }
       case "reconcileFinalSettlement": return e.reconcileFinalSettlement({ attempts: 1 });
       case "setMode":
         await e.setMode(args[0]);
@@ -368,11 +405,39 @@ class ExecutionHost {
       case "listSetups": return { ok: true, setups: this.setupStore.listSetups(), activeSetup: e.activeSetupSnapshot() };
       case "saveSetup": {
         const input = args[0] || {};
-        const version = this.setupStore.saveSetup({ name: input.name, id: input.id, settings: settingsFromEngine(e),
-          signalTimeframe: e.settings.timeframe, marketTimeframe: e.settings.timeframe, activate: true });
+        // The library editor saves a variant without loading it into the engine, so
+        // explicit settings are accepted here; the store validates them like any other.
+        const explicit = input.settings && typeof input.settings === "object" ? input.settings : null;
+        const settings = explicit ? explicit : settingsFromEngine(e);
+        const version = this.setupStore.saveSetup({
+          name: input.name,
+          id: input.id,
+          settings,
+          signalTimeframe: input.signalTimeframe || settings.timeframe,
+          marketTimeframe: input.marketTimeframe || settings.timeframe,
+          // A draft must not silently become the setup the live session is attributed to.
+          activate: input.activate === undefined ? !explicit : Boolean(input.activate),
+        });
         return { ok: true, setup: version, activeSetup: e.activeSetupSnapshot() };
       }
       case "copySetup": return { ok: true, setup: this.setupStore.copySetup(args[0] || {}) };
+      case "renameSetup": {
+        // Labels only: renaming never touches settings, fingerprints or the live engine state.
+        const renamed = this.setupStore.renameSetup({ id: (args[0] || {}).id, name: (args[0] || {}).name });
+        return { ok: true, ...renamed, setups: this.setupStore.listSetups(), activeSetup: e.activeSetupSnapshot() };
+      }
+      case "deleteSetup": {
+        const input = args[0] || {};
+        const active = this.setupStore.value.activeSetup;
+        // A running series keeps its attribution, but deleting the setup it trades
+        // under while money is at stake would leave the operator without a label.
+        if (active && active.id === input.id &&
+            (e.running || e._opening || e.openBet() || e.paper.openBet || e.liveBet || e._testPositionActive())) {
+          return { ok: false, reason: "execution_busy", state: e.snapshot() };
+        }
+        const deleted = this.setupStore.deleteSetup({ id: input.id });
+        return { ok: true, ...deleted, setups: this.setupStore.listSetups(), activeSetup: e.activeSetupSnapshot() };
+      }
       case "exportSetup": return this.setupStore.exportSetup(args[0] || {});
       case "importSetup": return { ok: true, setup: this.setupStore.importSetup(args[0] || {}) };
       case "applySetup": {
@@ -540,7 +605,8 @@ class ExecutionHost {
         if (!config.enabled || !config.token) return { ok: false, reason: "telegram_not_enabled" };
         if (!config.admins[0]) return { ok: false, reason: "telegram_admin_not_paired" };
         try {
-          const identity = await TelegramBot.testMessage(config.token, config.admins[0], this.engineOptions.telegramTransport || null);
+          const identity = await TelegramBot.testMessage(config.token, config.admins[0], this.engineOptions.telegramTransport || null,
+            (this.engine?.settings?.locale || this.store?.value?.locale) === "ru");
           return { ok: true, botName: identity.username };
         } catch (error) { return { ok: false, reason: error.code || "telegram_unavailable" }; }
       }

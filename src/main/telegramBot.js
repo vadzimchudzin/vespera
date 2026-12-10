@@ -1,6 +1,8 @@
 "use strict";
 
 const https = require("https");
+const { toRussian, keyboardToRussian } = require("./telegramRu");
+const { view: balanceView } = require("../shared/balance");
 const crypto = require("crypto");
 const { statusText: agentsStatusText, dailyText: agentsDailyText, alertText: agentsAlertText } = require("./agents/report");
 
@@ -13,6 +15,18 @@ const LIVE_SETTINGS = new Set([
   "dailyLossLimitUsd", "maxEntryPrice", "minOpeningAtr", "minCrossTicks", "confirmCount",
   "fastPeriod", "slowPeriod", "maType",
 ]);
+
+// The balance as the bot says it, from the same rules as the window (shared/balance.js): Paper is the virtual book, Auto
+// is the Polymarket wallet, and a dry run adds its virtual account on a line of its own. A number that was not read from
+// the wallet is never given out as the wallet's.
+function balanceLines(state) {
+  const balance = balanceView(state);
+  let head;
+  if (balance.value != null) head = `Balance: $${balance.value} · ${balance.source === "paper" ? "paper" : "wallet"}${balance.state === "stale" ? " · last known" : ""}`;
+  else if (balance.state === "checking") head = "Balance: checking";
+  else head = `Balance: unavailable${balance.reason ? ` (${balance.reason})` : ""}`;
+  return balance.virtual != null ? [head, `Dry-run account: $${balance.virtual}`] : [head];
+}
 
 class TelegramError extends Error {
   constructor(code, { status = 0, retryAfter = 0, permanent = false } = {}) {
@@ -144,10 +158,10 @@ class TelegramBot {
     return { id: String(result.id), username: result.username };
   }
 
-  static async testMessage(token, chatId, transport = null) {
+  static async testMessage(token, chatId, transport = null, russian = false) {
     if (!validateToken(token)) throw new TelegramError("telegram_token_invalid", { permanent: true });
     const identity = await TelegramBot.testToken(token, transport);
-    await telegramApi(token, "sendMessage", { chat_id: chatId, text: "Vespera Telegram test message: delivery is working." }, REQUEST_TIMEOUT_MS, transport);
+    await telegramApi(token, "sendMessage", { chat_id: chatId, text: russian ? toRussian("Vespera Telegram test message: delivery is working.") : "Vespera Telegram test message: delivery is working." }, REQUEST_TIMEOUT_MS, transport);
     return identity;
   }
 
@@ -269,8 +283,18 @@ class TelegramBot {
     try { this.store.update((config) => { config.lastError = code; }); } catch { /* Telegram errors cannot stop execution */ }
   }
 
+  // The interface language of the executor: the bot speaks it too.
+  _russian() {
+    return (this.host?.engine?.settings?.locale || this.host?.store?.value?.locale || "en") === "ru";
+  }
+
+  _say(text) {
+    return this._russian() ? toRussian(text) : text;
+  }
+
   async _reply(chatId, text, keyboard) {
-    return addOutbox(this.store, chatId, this._safeText(text), keyboard);
+    const russian = this._russian();
+    return addOutbox(this.store, chatId, this._safeText(russian ? toRussian(text) : text), russian ? keyboardToRussian(keyboard) : keyboard);
   }
 
   _safeText(value) {
@@ -333,6 +357,7 @@ class TelegramBot {
       [button(ru ? "Статус" : "Status", "status"), button(ru ? "Баланс" : "Balance", "balance")],
       [button(ru ? "Старт" : "Start", "start"), button(ru ? "Стоп" : "Stop", "stop")],
       [button(ru ? "Новая серия" : "New series", "new"), button(ru ? "Стратегия" : "Strategy", "strategy")],
+      [button(ru ? "Проверить ордер" : "Check order", "check")],
       [button(ru ? "Агенты" : "Agents", "agents")],
       [button(ru ? "Настройки" : "Settings", "settings"), ...(this._root(this._config()) === userId ? [button(ru ? "Админка" : "Admin", "admin")] : [])],
     ];
@@ -358,6 +383,7 @@ class TelegramBot {
     if (name === "/start") return this._start(chatId, userId);
     if (name === "/stop") return this._stop(chatId);
     if (name === "/new") return this._newSeries(chatId, userId);
+    if (name === "/check") return this._checkOrder(chatId);
     if (name === "/mode") return this._mode(chatId, params[0]);
     if (name === "/strategy") return this._strategy(chatId, params[0]);
     if (name === "/settings") return this._settings(chatId, params);
@@ -365,7 +391,9 @@ class TelegramBot {
     if (name === "/agents_stop") return this._agents(chatId, "stop");
     if (name === "/agents_start") return this._agents(chatId, "start");
     if (name === "/agents_report") return this._agents(chatId, "report");
-    return this._reply(chatId, "Commands: /menu /status /balance /start /stop /new /mode paper|auto /strategy [id] /settings field=value · paper agents: /agents /agents_report /agents_stop /agents_start");
+    const controls = this._say("Commands: /menu /status /balance /start /stop /new /check /mode paper|auto /strategy [id] /settings field=value");
+    const paper = this._locale() === "ru" ? "Бумажные агенты" : "Paper agents";
+    return this._reply(chatId, `${controls} · ${paper}: /agents /agents_report /agents_stop /agents_start`);
   }
 
   async _pair(userId, chatId, code) {
@@ -466,7 +494,7 @@ class TelegramBot {
       }
       return;
     }
-    const actionMatch = /^action:(status|balance|start|stop|new|strategy|settings|agents|admin|requests|users)$/.exec(data);
+    const actionMatch = /^action:(status|balance|start|stop|new|check|strategy|settings|agents|admin|requests|users)$/.exec(data);
     if (actionMatch) {
       const action = actionMatch[1];
       if (["admin", "requests", "users"].includes(action) && root !== userId) return this._reply(chatId, "Only the root administrator can manage access.");
@@ -475,6 +503,7 @@ class TelegramBot {
       if (action === "start") return this._start(chatId, userId);
       if (action === "stop") return this._stop(chatId);
       if (action === "new") return this._newSeries(chatId, userId);
+      if (action === "check") return this._checkOrder(chatId);
       if (action === "strategy") return this._strategy(chatId);
       if (action === "settings") return this._settings(chatId, []);
       if (action === "agents") return this._agents(chatId, "status");
@@ -571,20 +600,17 @@ class TelegramBot {
   async _status(chatId, balanceOnly = false) {
     if (!this._requireServer()) return this._serverOnly(chatId);
     const state = await this._call("snapshot");
-    const balance = state.mode === "paper" || state.settings?.dryRun
-      ? state.paper?.balance
-      : state.liveBalance?.value;
+    if (balanceOnly) return this._reply(chatId, balanceLines(state).join("\n"));
     const open = state.liveBet || state.paper?.openBet;
     const text = [
       `Execution: ${this._ownerSnapshot().owner === "local" ? "desktop" : "server"} · ${state.status || "unknown"} · ${state.running ? "running" : "stopped"}`,
       `Mode: ${state.mode}${state.settings?.dryRun && state.mode === "auto" ? " (dry run)" : ""}`,
       `Strategy: ${state.strategyName || state.strategyId || "unknown"}`,
-      `Balance: ${balance == null ? "unavailable" : `$${balance}`}`,
+      ...balanceLines(state),
       `Series: step ${state.risk?.step ?? "?"}/${state.risk?.maxSteps ?? "?"} · loss $${state.risk?.seriesLossUsd ?? "?"}`,
       `Position: ${open ? `${open.side || "?"} $${open.sizeUsd || "?"}` : "none"}`,
       `Pause: ${state.pauseReason || (state.risk?.halted ? "risk halt" : "none")}`,
     ].join("\n");
-    if (balanceOnly) return this._reply(chatId, `Balance: ${balance == null ? "unavailable" : `$${balance}`} · ${state.mode}${state.settings?.dryRun && state.mode === "auto" ? " (dry run)" : ""}`);
     return this._reply(chatId, text);
   }
 
@@ -602,7 +628,7 @@ class TelegramBot {
         config.confirmations.push({ id, userId, action: "live_start", expiresAt: this.now() + CONFIRMATION_TTL_MS,
           owner: owner.owner, ownerEpoch: owner.epoch, ownerActive: owner.active, fingerprint: this._riskFingerprint(state) });
       });
-      return this._reply(chatId, `Real-money start requested for ${state.strategyName || state.strategyId || "current strategy"} · base stake $${state.settings?.baseUsd ?? "?"} · max stake $${state.settings?.maxStakeUsd ?? "unlimited"}. Confirm within 60 seconds.`, [[{ text: "Confirm LIVE start", callback_data: `confirm:${id}` }]]);
+      return this._reply(chatId, `Real-money start requested for ${state.strategyName || state.strategyId || "current strategy"} · base stake $${state.settings?.baseUsd ?? "?"} · max stake $${Number(state.settings?.maxStakeUsd) > 0 ? state.settings.maxStakeUsd : "unlimited"}. Confirm within 60 seconds.`, [[{ text: "Confirm LIVE start", callback_data: `confirm:${id}` }]]);
     }
     return this._control(chatId, "paper_start");
   }
@@ -612,6 +638,38 @@ class TelegramBot {
     const state = await this._call("stop");
     this.host.setTelegramDesiredRunning?.(false);
     return this._reply(chatId, `Stopped. Current status: ${state.status || "stopped"}.`);
+  }
+
+  // Reconcile an order whose outcome is unknown against Polymarket's confirmed trades.
+  // Nothing is booked on a guess: without venue proof the order stays pending.
+  async _checkOrder(chatId) {
+    if (!this._requireServer()) return this._serverOnly(chatId);
+    const ru = (this.host?.engine?.settings?.locale || this.host?.store?.value?.locale) === "ru";
+    let result;
+    try { result = await this._call("reconcilePendingOrder"); }
+    catch (error) { result = { ok: false, reason: error?.code || "inspection_failed" }; }
+    if (result?.reason === "no_pending_order") return this._reply(chatId, ru ? "Неразобранных ордеров нет." : "No unresolved order.");
+    if (result?.reason === "canceled_unfilled") {
+      return this._reply(chatId, ru
+        ? "Polymarket подтвердил отмену ордера без исполнения. Откройте Vespera на компьютере, проверьте ордер и подтвердите его снятие. Торговля не возобновится автоматически."
+        : "Polymarket confirmed the order was canceled without a fill. Open Vespera on the desktop, inspect the order, and confirm Release canceled order. Trading will not resume automatically.");
+    }
+    if (!result?.ok) {
+      return this._reply(chatId, ru
+        ? `Ордер ${result?.clientOrderId || ""} пока не подтверждён Polymarket (${result?.reason || "unknown"}). Ничего не записано; повторите позже.`
+        : `Order ${result?.clientOrderId || ""} is not confirmed by Polymarket yet (${result?.reason || "unknown"}). Nothing was booked; try again later.`);
+    }
+    const fill = result.fill || {};
+    const shares = Number(fill.shares);
+    const amount = Number(fill.sizeUsd);
+    const price = Number(fill.price);
+    const what = Number.isFinite(shares) && Number.isFinite(amount)
+      ? `${fill.side || ""} ${shares.toFixed(2)} @ ${Number.isFinite(price) ? price.toFixed(2) : "?"} ($${amount.toFixed(2)})`.trim()
+      : (result.clientOrderId || "");
+    const status = result.state?.status || "";
+    return this._reply(chatId, ru
+      ? `Ордер подтверждён Polymarket: ${what}. Запись восстановлена${status ? `, статус: ${status}` : ""}. Итог раунда записывается по данным Polymarket; затем можно нажать «Старт».`
+      : `Order confirmed by Polymarket: ${what}. Booked${status ? `, status: ${status}` : ""}. The round result is recorded from Polymarket; then press Start.`);
   }
 
   async _newSeries(chatId, userId) {
@@ -704,8 +762,16 @@ class TelegramBot {
     if (event.type === "order") text = `Order update: ${payload.side || "?"} · $${payload.sizeUsd || "?"} · ${payload.status || payload.orderStatus || "unknown status"}${payload.price ? ` @ ${payload.price}` : ""}${payload.feeUsd ? ` · fee $${payload.feeUsd}` : ""}`;
     if (event.type === "settled") text = `Settlement: ${payload.side || "?"} · ${payload.status || "unknown"} · net P&L $${payload.pnl ?? payload.netPnl ?? "?"} · fee $${payload.feeUsd ?? "?"}`;
     if (event.type === "halt") text = `Risk halt: ${payload.reason || "execution halted"}. Review the desktop/server state; Telegram cannot clear safety locks.`;
-    if (event.type === "status" && ["paused", "halt", "daily_limit", "stopped"].includes(typeof event.payload === "string" ? event.payload : payload.status)) {
-      text = `Execution status: ${typeof event.payload === "string" ? event.payload : payload.status || "changed"}${payload.pauseReason ? ` · ${payload.pauseReason}` : ""}`;
+    if (event.type === "status") {
+      const status = typeof event.payload === "string" ? event.payload : payload.status;
+      if (["paused", "halt", "daily_limit", "stopped"].includes(status)) {
+        text = `Execution status: ${status || "changed"}${payload.pauseReason ? ` · ${payload.pauseReason}` : ""}`;
+        this._stopAnnounced = true;
+      } else if (this._stopAnnounced && ["watching", "order_sent", "waiting_settlement"].includes(status)) {
+        // The last word must not be «stopped» when trading went on: a Start, or the resume after a settlement.
+        text = "Execution status: running";
+        this._stopAnnounced = false;
+      }
     }
     if (text && payload.setup && ["order", "settled"].includes(event.type)) {
       const setup = payload.setup;
@@ -724,7 +790,7 @@ class TelegramBot {
       });
       if (changed) {
         const root = this._root(this._config());
-        if (root) addOutbox(this.store, root, connected ? "Desktop heartbeat restored. Server remains the execution owner." : "Desktop heartbeat lost. Server execution remains unchanged; Telegram will not take over the desktop.");
+        if (root) addOutbox(this.store, root, this._say(connected ? "Desktop heartbeat restored. Server remains the execution owner." : "Desktop heartbeat lost. Server execution remains unchanged; Telegram will not take over the desktop."));
       }
     } catch { /* Telegram storage failure must not affect heartbeat ownership */ }
   }

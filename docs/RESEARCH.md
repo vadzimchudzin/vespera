@@ -19,7 +19,12 @@ Current simulations assume outcome price **0.50** and the configured crypto
 fee schedule, with Binance determining Up/Down. They are explicitly approximate:
 historical Polymarket asks, liquidity, slippage and final venue outcomes are not
 reconstructed. Never describe these results as historical real-money returns.
-Unsettled last-round positions remain open, not counted as wins/losses.
+Historical runs do not open a final-round wager without its exact settlement
+candle. Forward Paper positions remain open until that candle arrives.
+Historical limit-order timing, hold duration and slippage are not modeled.
+Dates are UTC: the selected end day includes its final candle. Filtering by
+date precedes sample selection; available earlier candles provide warm-up.
+Empty input is rejected rather than presented as a completed zero-trade replay.
 
 ## Forward Paper experiments
 
@@ -40,8 +45,8 @@ is executor-specific and is not cloned with the trading-book handoff. Stop
 experiments and finish their open virtual rounds before changing executor.
 The persisted lab holds at most 30 runs, 5,000 input candles per run and 20,000
 settled trades per book; a trade-history ceiling prevents new entries rather
-than silently dropping earlier losses. The current Binance loader normally
-provides up to 2,000 candles even when a larger sample limit is selected.
+than silently dropping earlier losses. Historical loading paginates up to the
+requested 5,000 candles when available, independently of the chart cache.
 Periodic reports are available on demand by day/week/month; scheduled delivery
 is not included in this release.
 

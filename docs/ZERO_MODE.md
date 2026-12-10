@@ -12,8 +12,10 @@ outside this ownership protocol.
 
 The desktop's Server URL must be HTTPS with a valid certificate. HTTP is
 accepted only for literal loopback (`127.0.0.1` or `[::1]`), for local tests or
-an appropriately secured tunnel. Tokens must be at least 32 non-whitespace
-characters. Blank token inputs retain the existing encrypted token. The token
+an appropriately secured tunnel. Use a token with at least 32 non-whitespace characters. The desktop checks a
+minimum string length of 32 and rejects CR/LF. Server startup checks a minimum
+of 32 bytes and trims values read from a token file. These checks are not
+identical. Blank desktop inputs retain the existing encrypted token. The token
 is never part of renderer settings, snapshots or screenshots.
 
 For token rotation the desktop may replace its token for the same HTTPS

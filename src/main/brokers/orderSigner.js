@@ -9,6 +9,7 @@ const crypto = require("crypto");
 const CHAIN_ID = 137;
 const EXCHANGE_ADDRESS = "0xE111180000d2663C0091e4f400237545B87B996B";
 const NEG_RISK_EXCHANGE_ADDRESS = "0xe2222d279d744050d28e00520010520000310F59";
+const EXCHANGE_V3_ADDRESS = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa";
 const ZERO_BYTES32 = "0x" + "0".repeat(64);
 
 const ORDER_TYPES = {
@@ -44,12 +45,13 @@ const TYPED_DATA_SIGN_TYPES = {
   ],
 };
 
-function exchangeDomain(negRisk = false) {
+function exchangeDomain(negRisk = false, exchangeVersion = 2) {
+  if (exchangeVersion !== 2 && exchangeVersion !== 3) throw new Error("unsupported_exchange_version");
   return {
     name: "Polymarket CTF Exchange",
-    version: "2",
+    version: String(exchangeVersion),
     chainId: CHAIN_ID,
-    verifyingContract: negRisk ? NEG_RISK_EXCHANGE_ADDRESS : EXCHANGE_ADDRESS,
+    verifyingContract: exchangeVersion === 3 ? EXCHANGE_V3_ADDRESS : negRisk ? NEG_RISK_EXCHANGE_ADDRESS : EXCHANGE_ADDRESS,
   };
 }
 
@@ -135,10 +137,10 @@ function orderMessage(order) {
  *
  * @returns {Promise<{ order: object, signature: string }>}
  */
-async function signOrder(order, privateKey, { negRisk = false } = {}) {
+async function signOrder(order, privateKey, { negRisk = false, exchangeVersion = 2 } = {}) {
   const ethers = loadEthers();
   const wallet = new ethers.Wallet(normalizeKey(privateKey));
-  const domain = exchangeDomain(negRisk);
+  const domain = exchangeDomain(negRisk, exchangeVersion);
   const message = orderMessage(order);
 
   if (Number(order.signatureType) !== SIGNATURE_TYPES.DEPOSIT_WALLET) {
@@ -151,7 +153,7 @@ async function signOrder(order, privateKey, { negRisk = false } = {}) {
     name: "DepositWallet",
     version: "1",
     chainId: CHAIN_ID,
-    verifyingContract: order.maker,
+    verifyingContract: order.signer,
     salt: ZERO_BYTES32,
   });
   const { _TypedDataEncoder } = ethers.utils;
@@ -168,8 +170,8 @@ async function signOrder(order, privateKey, { negRisk = false } = {}) {
   return { order, signature };
 }
 
-function orderHash(order, { negRisk = false } = {}) {
-  return loadEthers().utils._TypedDataEncoder.hash(exchangeDomain(negRisk), ORDER_TYPES, orderMessage(order));
+function orderHash(order, { negRisk = false, exchangeVersion = 2 } = {}) {
+  return loadEthers().utils._TypedDataEncoder.hash(exchangeDomain(negRisk, exchangeVersion), ORDER_TYPES, orderMessage(order));
 }
 
 // ── legacy wallet address derivation (CREATE2) ────────────────────────────
@@ -275,6 +277,7 @@ async function signClobAuth(privateKey, { timestamp, nonce = 0 } = {}) {
 
 module.exports = {
   EXCHANGE_ADDRESS,
+  EXCHANGE_V3_ADDRESS,
   NEG_RISK_EXCHANGE_ADDRESS,
   CHAIN_ID,
   DOMAIN,

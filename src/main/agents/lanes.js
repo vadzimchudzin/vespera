@@ -12,6 +12,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { parseList, normalizeRound } = require("../brokers/polymarketMarkets");
 const { takerFee } = require("../fees");
 const { LatCert, lpSummary } = require("./v2cert");
 let WS_IMPL = null;
@@ -288,6 +289,7 @@ class LatencyLane {
     this.life = new Lifecycle();
     this.core = null;
     this.seq = 0;
+    this.epoch = 0;
     this.limits = { capitalUsd: 0, perTradeUsd: Infinity };
   }
 
@@ -305,6 +307,7 @@ class LatencyLane {
     this.primary = p.assets[0];
     this.core = new LatencyCore({ ...p, assets: [...new Set(this.combos.map(([k]) => k.split(" ")[0]))] });
     this.running = true;
+    const epoch = ++this.epoch;
     this.error = null;
     this.subs = new Set();
     this.cert.upAt = null;
@@ -313,7 +316,7 @@ class LatencyLane {
     this.life.every(10000, () => this._uptime());
     this.life.every(60000, () => this._persist());
     this._windows().catch(() => {}).finally(() => {
-      if (!this.running) return;
+      if (!this.running || epoch !== this.epoch) return;
       this._clob();
       this._binance(0);
     });
@@ -323,13 +326,18 @@ class LatencyLane {
     if (!this.running) return;
     this._uptime();
     this.running = false;
+    this.epoch += 1;
     this.life.clear();
+    this.clobOpen = false;
+    this.clob = null;
+    this.feeds.binance = this.feeds.clob = null;
     // trades still waiting for their 10-second exit are closed at the last known bid
     for (const pos of this.open.splice(0)) this._exitNow(pos, true);
     this._persist();
   }
 
   async _windows() {
+    const epoch = this.epoch;
     const now = this.now() / 1000;
     for (const [key, shadow] of this.combos) {
       const [a, tf] = key.split(" ");
@@ -341,10 +349,11 @@ class LatencyLane {
         if (!this.core || this.core.windows.has(slug)) continue;
         try {
           const rows = await this.net.json(`${GAMMA}/markets?slug=${encodeURIComponent(slug)}`);
+          if (epoch !== this.epoch) return;
           const m = Array.isArray(rows) ? rows[0] : null;
           if (!m || !this.core) continue;
-          const toks = JSON.parse(m.clobTokenIds), outs = JSON.parse(m.outcomes);
-          const up = toks[outs.indexOf("Up")];
+          const up = m.version === "v2" ? normalizeRound(m, slug)?.tokens.UP
+            : parseList(m.clobTokenIds)[parseList(m.outcomes).findIndex((o) => String(o).toLowerCase() === "up")];
           if (!up) continue;
           if (this.core.addWindow({ slug, asset: a, tf, start: s * 1000, end: (s + len) * 1000, up, shadow })) this._subscribe([up]);
         } catch { /* the next pass retries */ }
@@ -374,13 +383,16 @@ class LatencyLane {
     this.clobOpen = false;
     this.life.sockets.add(ws);
     let last = this.now();
+    const current = () => this.running && this.life.sockets.has(ws);
     ws.onopen = () => {
+      if (!current()) return;
       this.clobOpen = true;
       socketOpened(this);
       last = this.now();
       ws.send(JSON.stringify({ assets_ids: [...this.subs], type: "market", custom_feature_enabled: true }));
     };
     ws.onmessage = (e) => {
+      if (!current()) return;
       last = this.now();
       this.feeds.clob = last;
       if (typeof e.data !== "string" || (e.data[0] !== "{" && e.data[0] !== "[")) return;
@@ -389,12 +401,13 @@ class LatencyLane {
       for (const x of Array.isArray(j) ? j : [j]) this._clobMessage(x);
     };
     ws.onclose = () => {
+      if (!current()) return;
       this.life.sockets.delete(ws);
       this.clobOpen = false;
       this.core?.clearBooks();
       if (this.running) this.life.after(1000, () => this._clob());
     };
-    ws.onerror = (e) => { socketFailed(this, ws, e); try { ws.close(); } catch { /* closing */ } };
+    ws.onerror = (e) => { if (!current()) return; socketFailed(this, ws, e); try { ws.close(); } catch { /* closing */ } };
     const ping = this.life.every(2000, () => {
       if (ws !== this.clob) { clearInterval(ping); return; }
       if (this.clobOpen) { try { ws.send("PING"); } catch { /* closing */ } }
@@ -414,7 +427,9 @@ class LatencyLane {
     const ws = new this.WS(`${BINANCE_WS[i % BINANCE_WS.length]}/stream?streams=${streams}`);
     this.life.sockets.add(ws);
     let last = this.now();
+    const current = () => this.running && this.life.sockets.has(ws);
     ws.onmessage = (e) => {
+      if (!current()) return;
       const rt = this.now();
       last = rt;
       this.feeds.binance = rt;
@@ -428,10 +443,11 @@ class LatencyLane {
       if (jump) this._onJump(jump, rt);
     };
     ws.onclose = () => {
+      if (!current()) return;
       this.life.sockets.delete(ws);
       if (this.running) this.life.after(1000, () => this._binance(i + 1));
     };
-    ws.onerror = () => { try { ws.close(); } catch { /* closing */ } };
+    ws.onerror = () => { if (!current()) return; try { ws.close(); } catch { /* closing */ } };
     const watch = this.life.every(5000, () => {
       if (!this.life.sockets.has(ws)) { clearInterval(watch); return; }
       if (this.now() - last > 15000) { try { ws.close(); } catch { /* closing */ } }
@@ -511,7 +527,9 @@ class LatencyLane {
   // The result of a window once Polymarket has resolved it: 1 if Up won, 0 if Down, null while unknown.
   async _outcome(slug) {
     if (this.outcomes.has(slug)) return this.outcomes.get(slug);
+    const epoch = this.epoch;
     const rows = await this.net.json(`${GAMMA}/markets?slug=${encodeURIComponent(slug)}&closed=true`);
+    if (epoch !== this.epoch) return null;
     const m = Array.isArray(rows) ? rows[0] : null;
     if (!m || m.umaResolutionStatus !== "resolved") return null;
     const prices = JSON.parse(m.outcomePrices), outs = JSON.parse(m.outcomes);
@@ -526,10 +544,12 @@ class LatencyLane {
   // Held positions settle at the result; every traded window gets its result for the certificate's edge at
   // resolution, and finished windows fold into its sums.
   async _resolve() {
+    const epoch = this.epoch;
     for (const pos of [...this.held]) {
       if (this.now() < pos.end + 60000) continue;
       let up = null;
       try { up = await this._outcome(pos.slug); } catch { /* the next pass retries */ }
+      if (epoch !== this.epoch) return;
       const i = this.held.indexOf(pos);
       if (up == null || i < 0) continue;
       const y = pos.sign > 0 ? up : 1 - up;
@@ -539,6 +559,7 @@ class LatencyLane {
     for (const slug of this.cert.due(this.now(), 8)) {
       let up = null;
       try { up = await this._outcome(slug); } catch { /* retried with a backoff */ }
+      if (epoch !== this.epoch) return;
       if (up == null) this.cert.retry(slug, this.now()); else this.cert.outcome(slug, up);
     }
     this.cert.fold(this.now(), new Set([...this.open, ...this.held].map((p) => p.slug)));
@@ -598,6 +619,7 @@ class LatencyLane {
   // A fresh ledger and certificate for a new V2 test: the lane stops first; the trade logs stay as a record.
   reset() {
     this.stop();
+    this.epoch += 1;
     this.ledger = freshLedger(this.now());
     this.cert = new LatCert(null, this.now());
     this.outcomes.clear();
@@ -933,6 +955,7 @@ class LpLane {
     this.life = new Lifecycle();
     this.rtds = { open: false, msgs: 0, ours: 0, lastAt: null };
     this.busy = false;
+    this.epoch = 0;
     this.retryAt = 0;
     this._restore(readJson(this.file));
   }
@@ -966,27 +989,34 @@ class LpLane {
     if (typeof this.WS !== "function") { this.error = "agents_lane_no_websocket"; return; }
     if (proxyBlocked(this)) return;
     this.running = true;
+    const epoch = ++this.epoch;
     this.error = null;
     this.limits = { capitalUsd, perMarketUsd };
     this.p = { ...this.params, ...params };
     this._universe().then(() => {
-      if (!this.running) return;
+      if (!this._current(epoch)) return;
       this._persist();
       this._rtds();
       this._loop();
       this.life.every(60000, () => this._persist());
       this.life.every(6 * HOUR, () => { this._universe(true).catch(() => {}); });
     }).catch((error) => {
+      if (!this._current(epoch)) return;
       this.error = error && error.code ? error.code : "agents_lane_universe_failed";
       this.running = false;
       this.retryAt = this.now() + 10 * 60000;   // a failed build is retried in ten minutes, not every tick
     });
   }
 
+  _current(epoch) { return this.running && epoch === this.epoch; }
+
   stop() {
     if (!this.running) return;
     this.running = false;
     this.life.clear();
+    this.busy = false;
+    this.rtds.open = false;
+    this.rtds.lastAt = null;
     if (this.core) this.core.cancelAll();
     if (this.shadow) this.shadow.cancelAll();
     this._persist();
@@ -1004,6 +1034,8 @@ class LpLane {
   // The universe is rebuilt at most every 6 hours. A market that drops out keeps quoting while it holds inventory;
   // one that resolved settles its inventory at the result; a flat one moves its earnings to the bank and leaves.
   async _universe(rebuild = false) {
+    const epoch = this.epoch;
+    if (!this._current(epoch)) return;
     const s = this.saved || {};
     const fresh = !rebuild && this.core && Array.isArray(s.universe) && s.universe.length && this.now() - (s.builtAt || 0) < 6 * HOUR && s.capitalUsd === this.limits.capitalUsd;
     if (fresh) {
@@ -1012,6 +1044,7 @@ class LpLane {
       return;
     }
     let U = await this.build(this.net, { capitalUsd: this.limits.capitalUsd, perMarketUsd: this.limits.perMarketUsd, now: this.now() });
+    if (!this._current(epoch)) return;
     const have = new Set(U.map((u) => u.cid));
     const old = this.core ? this.core.markets : [];
     for (const m of old) {
@@ -1019,6 +1052,7 @@ class LpLane {
       const twin = this.shadow ? this.shadow.byCid.get(m.cid) : null;
       if (Math.abs(m.st.inv) > EPS || (twin && Math.abs(twin.st.inv) > EPS)) {
         const payout = await this._result(m).catch(() => null);
+        if (!this._current(epoch)) return;
         if (payout == null) { U = U.concat([{ cid: m.cid, tok: m.tok, tok2: m.tok2, slug: m.slug, ev: m.ev, rate: m.rate, v: m.v, ms: m.ms, tick: m.tick, size: m.size }]); continue; }
         if (Math.abs(m.st.inv) > EPS) this._fills([{ t: this.now(), cid: m.cid, slug: m.slug, side: "result", px: payout, q: r2(m.st.inv), how: "result", mid: m.mid, inv: 0 }]);
         for (const x of twin ? [m, twin] : [m]) {
@@ -1058,13 +1092,17 @@ class LpLane {
     if (!ws) { this.life.after(5000, () => this._rtds()); return; }
     this.life.sockets.add(ws);
     let last = this.now();
+    const epoch = this.epoch;
+    const current = () => this._current(epoch) && this.life.sockets.has(ws);
     ws.onopen = () => {
+      if (!current()) return;
       this.rtds.open = true;
       socketOpened(this);
       last = this.now();
       ws.send(JSON.stringify({ action: "subscribe", subscriptions: [{ topic: "activity", type: "trades" }] }));
     };
     ws.onmessage = (e) => {
+      if (!current()) return;
       last = this.now();
       const data = typeof e.data === "string" ? e.data : String(e.data || "");
       if (data[0] !== "{") return;
@@ -1082,11 +1120,12 @@ class LpLane {
       if (this.shadow) this.shadow.trade(trade, last);
     };
     ws.onclose = () => {
+      if (!current()) return;
       this.life.sockets.delete(ws);
       this.rtds.open = false;
       if (this.running) this.life.after(2000, () => this._rtds());
     };
-    ws.onerror = (e) => { socketFailed(this, ws, e); try { ws.close(); } catch { /* closing */ } };
+    ws.onerror = (e) => { if (!current()) return; socketFailed(this, ws, e); try { ws.close(); } catch { /* closing */ } };
     const ping = this.life.every(5000, () => {
       if (!this.life.sockets.has(ws)) { clearInterval(ping); return; }
       if (this.rtds.open) { try { ws.send("PING"); } catch { /* closing */ } }
@@ -1096,11 +1135,13 @@ class LpLane {
 
   _loop() {
     if (!this.running) return;
-    const ms = this.p.pollMs;
+    const epoch = this.epoch, ms = this.p.pollMs;
     this.life.after(ms - (this.now() % ms) + 500, async () => {
-      if (!this.busy && this.running) {
+      if (!this._current(epoch)) return;
+      if (!this.busy) {
         this.busy = true;
-        try { await this._poll(); } catch { this.error = "agents_lane_poll_failed"; }
+        try { await this._poll(); } catch { if (this._current(epoch)) this.error = "agents_lane_poll_failed"; }
+        if (!this._current(epoch)) return;
         this.busy = false;
       }
       this._loop();
@@ -1108,12 +1149,15 @@ class LpLane {
   }
 
   async _poll() {
+    const epoch = this.epoch;
+    if (!this._current(epoch)) return;
     const toks = this.core.markets.map((m) => m.tok), books = new Map();
     const batches = [];
     for (let i = 0; i < toks.length; i += 100) batches.push(toks.slice(i, i + 100));
     for (let i = 0; i < batches.length; i += 5) {
       const res = await Promise.all(batches.slice(i, i + 5).map((b) =>
         this.net.json(`${CLOB}/books`, { method: "POST", body: b.map((t) => ({ token_id: t })), timeout: 30000 }).catch(() => null)));
+      if (!this._current(epoch)) return;
       for (const r of res) for (const b of r || []) books.set(b.asset_id, b);
     }
     if (!this.running || !books.size) return;

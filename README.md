@@ -2,17 +2,19 @@
 
 Glass desktop terminal for BTC 15m Polymarket Up/Down.
 
-**v0.28.2.** SMA/EMA 200/20 on a **closed** candle `S`, bet on **S+1**. Arrow sits on the entry candle. Auto prices the live Polymarket round and sends **CLOB V2** signed orders once the wallet, a signing key and the derived CLOB keys are in the API panel.
+**V2money (package 0.28.2, main fixes integrated through 0.31.12).** SMA/EMA 200/20 on a **closed** candle `S`, bet on **S+1**. Arrow sits on the entry candle. Auto prices the live Polymarket round and sends **CLOB V2** signed orders once the wallet, a signing key and the derived CLOB keys are in the API panel.
 
 **Для следующих агентов:** [подробный отчёт и передача проекта](#отчёт-и-передача-проекта--2026-10-06) · [ROADMAP](ROADMAP.md) · [правила Zero Mode](docs/ZERO_MODE.md). Публикация релиза не означает слияние PR в `main`; перед продолжением сверяйте GitHub.
 
 **Payout is not ×2.** Polymarket pays $1 per winning share, so the multiple is `1 / price`. At an ask of 0.72 a $1 stake returns $1.39 while a loss still costs the full $1 — Paper books results on that same number. Crypto rounds also charge a taker fee of `0.07 × p × (1 − p)` per share (≈3.5% of the stake at 0.50), paid in USDC on top of the stake and lost on either outcome. Paper and live P&L both deduct it; Paper without a live quote assumes a price of 0.50. A flat ×2 martingale does **not** recover a loss at those odds; size the series accordingly.
 
-**Resolution.** Paper and dry run settle on Binance. Real-money positions now wait
+**Resolution.** Paper and dry run settle on Binance. Real-money positions wait
 for the final Polymarket result: Binance is only a provisional checkpoint, not a
-series win/loss. This conservative implementation stops entries until finality;
-after the final result, inspect the series and press Start to resume. It may skip
-rounds while waiting. See [financial reconciliation](docs/RECONCILIATION.md).
+series win/loss. Entries stop until finality, so a round that closes meanwhile may
+be skipped; once the final result is applied, a session that was trading starts
+again by itself through the ordinary Start with all of its checks. It does not
+after an explicit Stop, a series halt, another pause or a failed settlement:
+inspect the series and press Start then. See [financial reconciliation](docs/RECONCILIATION.md).
 
 **Operations and secrets.** [Server operations](docs/OPERATIONS.md) provides
 preflight, offline backup, fenced isolated restore, monitor units and a TLS example.
@@ -92,6 +94,8 @@ the existing engine and risk rules. See [Telegram onboarding and limitations](do
 | Auto | Auto / Авто | Prices the live round on `clob.polymarket.com`, signs CLOB V2 EIP-712 orders and posts them as FAK (fill-and-kill) with 2 cents of price room. Needs wallet, private key and the derived CLOB keys. Verified mappings: **BTC, ETH, SOL, XRP, DOGE, BNB, HYPE** on **5m/15m**, and **BTC, ETH, SOL, XRP** on **1h/4h**. Longer rounds must match the exact UTC interval, tokens and resolution rules; no missing round falls back to 15m. Paper keeps Binance chart intervals. Minimum order is 5 shares; the wallet must hold stake + taker fee. |
 
 **Connect** in the API panel checks the account; it does not place trades.
+
+**Balance.** Paper shows its virtual book. Auto shows what the Polymarket wallet holds — a dash while it is being read or when it cannot be, the last known figure marked as stale if Polymarket stops answering — and a dry run keeps its bets on a separate virtual account that is reported apart. The window and Telegram follow the same rule; the demo book is never shown as the wallet.
 
 **Safeguards.** Auto starts in **dry run**: everything but posting the order (price, stake, fee, balance check, real signature), booked apart from real money. Turning it off makes Start ask for confirmation with the stakes and total at risk. An optional daily loss limit stops trading until midnight. A watchdog pauses Auto when Polymarket is unreachable or an order error would repeat (no balance, lot under the minimum, repeated rejections).
 
@@ -381,11 +385,16 @@ EXE и macOS Universal DMG опубликованы; подпись ad-hoc и о
    по Chainlink. `_reconcileLive` сообщает mismatch, но не пересчитывает серию
    автоматически. Перейти к предварительному/окончательному результату и
    детерминированной коррекции; сначала определить политику следующих входов.
-3. **Защита ключей — P0/P1.** `safeStorage` используется где доступен; headless
-   fallback AES-ключ выводится из hostname/user/path, это не секретный master key.
-   `encryptSecret` при крайней ошибке может вернуть plaintext. Пересмотреть на
-   fail-closed хранение и отдельный защищённый master key/OS secret store.
-   Нельзя писать, что текущая схема защищает от владельца файловой системы.
+3. **Защита ключей — закрыто по fail-closed, остаётся один предел.** `safeStorage`
+   используется где доступен. Без него ключ — случайные 32 байта в
+   `<data>/.secrets/master.key`: каталог 0700, файл 0600, при загрузке
+   проверяются права и отказ на symlink (`secret_key_permissions_invalid`).
+   `encryptSecret` **никогда** не возвращает plaintext: при невозможности
+   зашифровать — ошибка `secret_encryption_failed`, запись не происходит. Ключ
+   не попадает ни в handoff, ни в экспорт. Предел остаётся один и его нельзя
+   замалчивать: ключ лежит рядом с данными, поэтому схема защищает бэкапы и
+   облачную синхронизацию, но не владельца той же учётной записи на этой машине.
+   Старые machine-derived ключи расшифровываются (`encl:`), новые не пишутся.
 4. **Деньги — P1.** `money.js` — небольшой cent-wrapper над JS Number, не
    полноценная decimal-библиотека. Risk/fees/shares также используют Number.
    Проверить микроединицы, округления/границы/большие суммы, затем выбрать

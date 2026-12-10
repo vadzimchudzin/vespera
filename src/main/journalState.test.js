@@ -167,11 +167,11 @@ function tempJournal() {
   const options = { maxMemoryEntries: 8, maxBytes: 256, maxFiles: 1 };
   const journal = new Journal(file, options);
   for (let cycle = 0; cycle < 100; cycle += 1) {
-    journal.write({ type: "settled", status: "loss", pnl: "-1.00" });
-    journal.write({ type: "settled", status: "loss", pnl: "-1.00" });
+    journal.write({ type: "settled", ts: 946684800000, status: "loss", pnl: "-1.00" });
+    journal.write({ type: "settled", ts: 946684800000, status: "loss", pnl: "-1.00" });
     journal.write({ type: "lot_confirmed", baseUsd: "1.00", resetRisk: true });
   }
-  journal.write({ type: "settled", status: "loss", pnl: "-2.00" });
+  journal.write({ type: "settled", ts: 946684800000, status: "loss", pnl: "-2.00" });
   const restored = new Journal(file, options);
   const riskEvents = restored.restoreEntries.filter((entry) => entry.type === "settled");
   assert.ok(riskEvents.length <= options.maxMemoryEntries, "reset cycles remain under the replay cap");
@@ -204,7 +204,7 @@ function tempJournal() {
     roundCloseTs: 987654321,
   });
   for (let cycle = 0; cycle < 30; cycle += 1) {
-    journal.write({ type: "settled", status: "loss", pnl: "-1.00" });
+    journal.write({ type: "settled", ts: 946684800000, status: "loss", pnl: "-1.00" });
     journal.write({ type: "lot_confirmed", resetRisk: true });
   }
 

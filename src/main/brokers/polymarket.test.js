@@ -20,7 +20,7 @@ const { createVenue } = require("./index");
 {
   const tokens = mapTokens({
     outcomes: '["Up","Down"]',
-    clobTokenIds: '["111","222"]',
+    version: "v1", clobTokenIds: '["111","222"]',
   });
   assert(tokens.UP === "111" && tokens.DOWN === "222", "map Up/Down tokens");
 }
@@ -34,7 +34,7 @@ const { createVenue } = require("./index");
       {
         question: "Bitcoin Up or Down",
         outcomes: ["Up", "Down"],
-        clobTokenIds: ["aaa", "bbb"],
+        version: "v1", clobTokenIds: ["111", "222"],
         active: true,
         closed: false,
         acceptingOrders: true,
@@ -44,7 +44,7 @@ const { createVenue } = require("./index");
   };
   const round = normalizeRound(event, "btc-updown-15m-1");
   assert(round.acceptingOrders === true, "accepting");
-  assert(round.tokens.UP === "aaa" && round.tokens.DOWN === "bbb", "tokens");
+  assert(round.tokens.UP === "111" && round.tokens.DOWN === "222", "tokens");
 }
 
 async function adapterCases() {
@@ -63,7 +63,7 @@ async function adapterCases() {
               {
                 question: "Bitcoin Up or Down",
                 outcomes: ["Up", "Down"],
-                clobTokenIds: ["up-id", "down-id"],
+                version: "v1", clobTokenIds: ["111", "222"],
                 active: true,
                 closed: false,
                 acceptingOrders: true,
@@ -76,7 +76,7 @@ async function adapterCases() {
     const res = await resolveUpDown(client, { symbol: "BTCUSDT", timeframe: "15m", tsMs: 1_789_677_226_000 });
     assert(res.ok === true, "resolve ok");
     assert(res.slug === "btc-updown-15m-1789677000", res.slug);
-    assert(res.round.tokens.UP === "up-id", "up token");
+    assert(res.round.tokens.UP === "111", "up token");
   }
 
   const client = {
@@ -96,7 +96,7 @@ async function adapterCases() {
             {
               question: "Bitcoin Up or Down - test",
               outcomes: ["Up", "Down"],
-              clobTokenIds: ["u", "d"],
+              version: "v1", clobTokenIds: ["111", "222"],
               active: true,
               closed: false,
               acceptingOrders: true,
@@ -112,7 +112,7 @@ async function adapterCases() {
   assert(ping.venue === "polymarket", ping.venue);
   assert(ping.trading === false, "no live trading yet");
   const round = await live.resolveRound(1_789_677_226_000);
-  assert(round.ok && round.round.tokens.UP === "u", "resolve Up token");
+  assert(round.ok && round.round.tokens.UP === "111", "resolve Up token");
   const bal = await live.getBalance();
   assert(bal == null, "no L2 balance");
   let threw = false;

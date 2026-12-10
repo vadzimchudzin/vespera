@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - "hoplite/**"
+      - main
+      - V2money
 
 permissions:
   contents: read

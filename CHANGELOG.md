@@ -1,5 +1,82 @@
 # Changelog
 
+## V2money — main integration (unreleased)
+
+- Integrates main through `b3980b8` without releasing a new app version. The
+  package remains V2's 0.28.2. Earlier main and V2 entries below describe their
+  respective branch history, not additional releases from V2money.
+- Retains the paper-only agents desk, a9/a10 lanes, separate V2 account,
+  computed certificates and standalone real-data collector.
+- Inherits signing/market, research persistence, AI error recovery, and desktop
+  controls/chart improvements. See `docs/V2_INTEGRATION_VERIFICATION.md` for
+  the checks performed on the merged tree and their limits.
+
+## 0.31.5 — 2026-12-01
+
+### Changed
+
+- **Binance.US candles no longer block real-money trading.** If both Binance.com REST hosts are unreachable and history comes from Binance.US, Start is allowed and a running series keeps placing orders. The fallback is still shown in the header and journaled (`feed_fallback_binance_us` at Start, `signal_on_binance_us` for each real-money signal on such candles).
+
+### Fixed
+
+- **Real-money Start was refused and a running series paused with `feed_source_not_binance_com` ("свечи идут не с Binance.com") although Binance.com data was reachable.** The candle stream rotated through a list of WebSocket hosts that included a Binance.US stream. Any dropped Binance.com socket (a stale connection, a network blip, a 451 from `stream.binance.com` on a server outside Binance.com's regions) moved the rotation to Binance.US, and once that socket connected the feed stayed there with no way back. The feed then reported itself as degraded: Start on real money was refused, and the next signal of a running series paused trading with "no real order was placed". The stream now rotates through Binance.com hosts only; closed candles still come from the Binance.com REST history every 15 seconds if no stream is up, so another exchange's candles are never streamed. A closed or stale stream is no longer reported as the current source.
+- **A single transient miss on both Binance.com REST hosts no longer switches the history to Binance.US.** Both Binance.com hosts are tried twice before the flagged Binance.US fallback, so one timeout at the moment of a signal no longer pauses the series.
+- **WebSocket reconnect backoff resets after a good connection.** It used to count every reconnect since launch, so after a few drops each later reconnect waited the full 15 seconds.
+- **Telegram showed "предел ставки $0" on the real-money confirmation when no stake limit was set.** A limit of 0 means no limit; it now reads "не задан".
+
+## 0.31.4 — 2026-11-26
+
+### Fixed
+
+- **An unknown order from a closed round could never be reconciled: the session stayed paused with `order_outcome_unknown`.** Once a round has closed Polymarket purges the order from `GET /data/order` and answers with an empty body, which was read as "lookup unavailable" on every check. For a closed round the fill is now proven from our own trade history (`/data/trades` for our wallet within the round's time window): every CONFIRMED trade that names the order is summed, as taker or as maker. While the round is still open an empty answer proves nothing and the order stays pending; no trade naming the order leaves it unproven. Nothing is booked on a guess.
+- **Maker fills from the venue were refused even when the order was still available.** Polymarket leaves `fee_rate_bps` empty on maker rows (makers pay no fee) and reports prices as floats (`0.4200001236066324` for a 0.42 limit). These were rejected as `order_fee_unproven` / `trade_amount_invalid`; an empty maker fee now counts as zero and prices are compared to the limit within 1e-6. 0.31.3's tests used idealised rows; the new tests use Polymarket's actual answers for the order that paused a session on 2026-11-26.
+
+### Added
+
+- **Telegram: "Check order" button and `/check`.** Reconciles the pending order against Polymarket in one tap: books the confirmed fill, releases the unknown-order lock and, for a round that has already closed, records its result from Polymarket right away. Without venue proof it books nothing and says why. Previously this was only possible from the desktop app.
+
+## 0.31.3 — 2026-11-26
+
+### Fixed
+
+- **A resting limit that someone else filled paused trading with `order_outcome_unknown: trade_identity_mismatch`.** A resting (GTC) entry that rests on the book is the *maker* of the trade that fills it. Fill evidence only accepted trades where our order was the taker (`taker_order_id` = our order, `trader_side = TAKER`), so a partial or full fill of a resting order was treated as unproven: the session paused, the pending order stayed unresolved and the real position on Polymarket was not booked. Fill evidence now reads maker trades from our own row in `maker_orders` (order id, wallet, token, side, matched amount, price, maker fee rate) — the trade's top-level side/asset/size/price describe the taker, who may be buying the opposite outcome. A mix of a taker part (crossed at post) and maker fills is summed. Identity checks are unchanged in strictness: a maker row for another order, wallet, token or side is still rejected. A pending order left by this bug reconciles through **Check order** once 0.31.3 runs.
+- **An unknown order outcome is no longer logged as "Polymarket unavailable".** The venue had answered; only the fill was unproven. The session still pauses until the order is checked, but the venue-failure counter is not raised, so the message no longer points at connectivity or a region block.
+
+## 0.31.0 — 2026-11-20
+
+### Added
+
+- Saved-version editor (see below).
+
+### Fixed
+
+- `entryStyle`/`holdSeconds` were missing from the settings store defaults and from the snapshot whitelist, which broke saving any setup on a fresh install and reset the panel to the default. Both fixed, with guards.
+- Saved libraries from earlier builds are upgraded on read instead of failing validation.
+
+## 0.30.0 — 2026-11-20
+
+- **Saved setups can be renamed and deleted.** The setup library used to be write-only: a name could only change by saving a new version from the live settings, and an unwanted setup stayed forever. Settings → Strategy now has **Rename** (a label change that never touches settings, fingerprints or version numbers, and is allowed while trading runs) and **Delete** (removes the setup and its history after an explicit confirmation, and clears the active reference). Deleting the setup that is currently trading is refused while a position, pending order or test round is open, so a live book is never left without its label. Booked trades keep the attribution captured at preparation, and the journal and CSV stay readable after a setup is gone. Both actions travel over the Zero Mode service protocol, and the store rejects unknown ids, empty names and corrupt files exactly as it did before.
+- **AI advice speaks the interface language.** The explanation came back in English even with the window in Russian, because the system prompt never said which language to answer in. Settings → Language now decides it: the window sends its locale with the request and the prompt asks for Russian prose while indicator names, numbers and the JSON contract stay in English. Only `en` and `ru` are recognised — any other value falls back to English, so a locale string can never smuggle instructions into the system prompt.
+- **A stake under the venue's minimum lot no longer stops trading.** With max entry price off, the bot sized the bet from the previous round's ask; at 0.70 the cheapest order is 5 shares ≈ $3.50, so a $1 lot came back as `below_min_size` and Auto paused until someone pressed Start — the same happened when the wallet could not cover stake and fee. The entry now checks the round's own minimum lot before signing: the stake is raised to the lot when the cap and budget allow it, the round is skipped when they do not, and the wallet is spent down to what it holds instead of being refused. A quote with no asks at the round open is re-read up to three times, so the bet is no longer priced from the previous round. Three funding skips in a row still pause Auto with the venue's message, so an empty wallet cannot hide. Changelog note: a resting limit (GTC) needs a cancel path the CLOB client does not have yet; a marketable order at the ask plus slippage is still the only entry.
+- **Edit a saved version without stopping the engine.** The library could only save whatever the engine was running, and applying a setup is refused while a series is open — so preparing a variant meant stopping trading. Now **Edit** opens the selected version as a draft, lists the fields that decide trades, and saves it as a new version without applying it. The live session keeps its settings and attribution; you apply the new version when you want it. Fields the editor does not show are carried over untouched.
+- **Two defects found while building it, both fixed.** `src/main/settingsStore.js` keeps its own `DEFAULTS`, separate from the shared ones — and it was missing `entryStyle`/`holdSeconds`, so a fresh engine had no value for them and *every* save of a setup failed with `invalid_setup_entryStyle`. The engine's snapshot also had an explicit settings whitelist that omitted both fields, so the panel would have shown "marketable / 45" no matter what was saved. Both are covered by tests now: a guard asserts every `SETUP_FIELDS` entry has a settings-store default, and the resting-order suite asserts the snapshot carries the entry style.
+- **Old libraries upgrade instead of failing.** A version saved before a field existed would have failed validation and taken the whole library with it. On read, missing fields take their defaults, the fingerprint is recomputed and the file is written back once.
+- **Key storage documented as it actually is.** The README still claimed `encryptSecret` could fall back to plaintext and that the key was derived from hostname/user/path. Neither is true any more: encryption fails closed, the master key is 32 random bytes in a 0700 directory as a 0600 file, permission drift and symlinks are refused, and the key never enters a handoff or an export. The remaining limit — the key sits next to the data, so it protects backups and sync but not the owner of the same local account — is now stated instead of implied.
+- **A deleted setup now stays deleted across devices.** The library merges as a union, so a removal on one device came back from the other on the next handoff. Deletion now leaves a tombstone (`deleted: [{ id, at }]`, last 200 kept) that travels with the library: the merge drops the setup on both sides and clears an active reference pointing at it. Files written by older builds carry no `deleted` key and still load; saving a new version over a deleted id deliberately lifts the marker.
+- **Resting limit entries (GTC).** Settings → Execution → *Entry order* can now place a resting limit instead of the marketable FAK: the order sits on the book for a hold window (5–600 s, always cancelled before the round closes), fills at its limit or is withdrawn, and never pays more than the limit. The CLOB client gained `cancelOrder` (DELETE /order) — without it an order that outlives its round could not be withdrawn, which is why the feature was missing. A resting order is journaled before the wait, so a restart settles it before anything new opens; a fill that happened while the app was down stops the session with `resting_order_recovered` instead of guessing. A cancel that fails also pauses rather than trading on with an untracked order.
+- **`main` is tested on every push.** The workflow only ran on pull requests and `hoplite/**` branches, so a direct commit to `main` reached users without the Linux/Windows/macOS test matrix. The three-OS run now also triggers on `main`.
+
+## 0.26.2 — 2026-11-12
+
+- **The balance in Auto is the Polymarket wallet's, never the demo book.** After the server was restarted (an update, a crash, the handoff to the server) the window and Telegram showed the virtual Paper balance — the restored $1000-based demo book, e.g. $1005.13 — as the account balance, while the wallet held less; the wallet was read only after a Connect or the first settled trade. Now an Auto session that has not read its wallet yet says *checking* (a dash in the window), reads it by itself as soon as the state is looked at — the server does it while it warms its chart after a start — and renews it at most every 30 s while somebody looks, with one light request instead of a full ping. A failed reading keeps the last real figure, marked *stale*, instead of turning into $0.00 or the demo book; a changed wallet or key starts again from *checking*, and a late answer for the old account or mode is dropped. One shared rule (`src/shared/balance.js`) now decides what every screen shows: Paper — the virtual book; Auto — the wallet, and during a dry run the virtual account is reported apart. Telegram `/status` and `/balance` label the figure («кошелёк Polymarket» / «виртуальный (Пейпер)» / «пробный счёт») and say *unavailable* instead of $0.00. In Zero Mode the window no longer paints the local engine's virtual book while the server has not answered yet, and the footer shows a dash, not «$1,000.00», before the first snapshot.
+- **Telegram speaks Russian when the interface does.** With the interface language set to Russian the bot's notifications, replies and buttons are in Russian: trade reports, status, the desktop going offline, confirmations. English stays as it was.
+- **Telegram says when trading goes on again.** After «stopped» or «paused» the bot was silent about the next Start or the resume after a settlement, so the last message looked as if the bot had died. It now reports «running» once trading continues. The message about a closed desktop says plainly that the server keeps working.
+- **Auto no longer stays stopped after every real-money trade.** When a round closed, the session paused to wait for the final Polymarket result and then stayed stopped until someone pressed Start — so after each trade the bot silently stopped trading. It now starts again by itself once the final result is applied, through the ordinary Start with all of its checks. It does not start again after an explicit Stop, a series halt, another pause or a failed settlement. The server keeps its restart intent through this wait, so a restart in the middle resumes too.
+- **The desktop no longer looks disconnected during a long command.** The heartbeat waited in the same queue as commands; a slow Start made the server report the desktop as lost.
+- **Verification:** the complete automated suite (52 test files) on Linux and on the Node and production dependencies of a Zero Mode server; new tests reproduce the demo-balance symptom on the previous code end to end (HTTP service, execution host, router, Telegram bot in English and Russian), and the window footer was exercised in headless Chromium against real engine snapshots. No real-money order was sent during testing. See [release verification](docs/RELEASE_VERIFICATION.md).
+
+## 0.26.1 — 2026-11-09
+
 ## 0.28.2 — 2026-11-09
 
 - **Zero Mode device reset:** Settings → Execution now has an explicit recovery-code action. It stops execution, revokes the shared server token, and shows a new token for signing in again. The authoritative book, settings and history are preserved on the server for the first new device; the new device does not overwrite them with its local book.

@@ -17,15 +17,17 @@ function createStore() {
   return new TelegramConfigStore(dir);
 }
 
-function fakeHost() {
+function fakeHost(snapshot = {}) {
   return {
     calls: [],
     async call(method, args = []) {
       this.calls.push({ method, args });
       if (method === "snapshot") return {
-        mode: "auto", running: false, status: "stopped", strategyId: "sma200_20", strategyName: "SMA 200/20",
+        mode: "auto", book: "live", running: false, status: "stopped", strategyId: "sma200_20", strategyName: "SMA 200/20",
         settings: { dryRun: false, baseUsd: "5.00" }, risk: { step: 2, maxSteps: 6, seriesLossUsd: 4 },
-        paper: { balance: "1000.00", openBet: null }, liveBalance: { value: "47.25" }, strategies: [{ id: "sma200_20" }],
+        paper: { balance: "1000.00", openBet: null }, liveBalance: { ok: true, value: "47.25", source: "live", pulsing: false },
+        strategies: [{ id: "sma200_20" }],
+        ...snapshot,
       };
       if (method === "start") return { ok: true };
       if (method === "stop") return { status: "stopped" };
@@ -88,7 +90,8 @@ async function run() {
   assert.ok(store.read().users.includes("222"), "root admin can approve a private access request");
   await service.processUpdate(privateMessage(7, "222", "/status"));
   assert.ok(host.calls.some((call) => call.method === "snapshot"));
-  assert.match(store.read().outbox.at(-1).text, /Balance: \$47\.25/);
+  assert.match(store.read().outbox.at(-1).text, /Balance: \$47\.25 · wallet/);
+  assert.ok(!/1000\.00/.test(store.read().outbox.at(-1).text), "the virtual book is not the wallet");
   await service.processUpdate(callback(8, "222", "action:admin"));
   assert.match(store.read().outbox.at(-1).text, /Only the root administrator/);
 
@@ -224,6 +227,136 @@ async function run() {
   assert.deepEqual(menuStore.read().admins, ["111"], "approved users cannot revoke administrator access");
   await menuBot.processUpdate(callback(5, "111", "revoke:222"));
   assert.deepEqual(menuStore.read().users, [], "admin revokes access through the button");
+
+  // After «stopped» the bot says when trading goes on again; nothing is said when it never reported a stop.
+  const statusStore = createStore();
+  statusStore.write({ ...statusStore.read(), token: TOKEN, enabled: true, admins: ["111"] });
+  const statusBot = bot(statusStore);
+  const texts = (s) => s.read().outbox.map((row) => row.text);
+  statusBot.enqueueEvent({ type: "status", payload: "watching" });
+  assert.deepEqual(texts(statusStore), [], "a start that follows no reported stop is not announced");
+  statusBot.enqueueEvent({ type: "status", payload: "stopped" });
+  statusBot.enqueueEvent({ type: "status", payload: "warming_up" });
+  statusBot.enqueueEvent({ type: "status", payload: "watching" });
+  statusBot.enqueueEvent({ type: "status", payload: "watching" });
+  assert.deepEqual(texts(statusStore), ["Execution status: stopped", "Execution status: running"]);
+  statusBot.enqueueEvent({ type: "status", payload: { status: "paused", pauseReason: "final_settlement_pending:abc" } });
+  statusBot.enqueueEvent({ type: "status", payload: "watching" });
+  assert.deepEqual(texts(statusStore).slice(2), ["Execution status: paused · final_settlement_pending:abc", "Execution status: running"]);
+
+  // The executor's interface language is Russian: the bot speaks Russian, buttons included.
+  const ruStore = createStore();
+  ruStore.write({ ...ruStore.read(), token: TOKEN, enabled: true, admins: ["111"] });
+  const ruHost = fakeHost();
+  ruHost.engine = { settings: { locale: "ru" } };
+  const ruBot = bot(ruStore, ruHost);
+  ruBot.enqueueEvent({ type: "status", payload: "stopped" });
+  ruBot.enqueueEvent({ type: "status", payload: "watching" });
+  ruBot.enqueueEvent({ type: "status", payload: { status: "paused", pauseReason: "final_settlement_pending:abc" } });
+  ruBot.enqueueEvent({ type: "order", payload: { side: "DOWN", sizeUsd: "5.000000", status: "matched", price: 0.48515, feeUsd: "0.18020" } });
+  ruBot.enqueueEvent({ type: "settled", payload: { side: "DOWN", status: "loss", pnl: "-5.18", feeUsd: "0.180200", setup: { name: "2 ема", version: 2, modified: true, fingerprint: "d529afb29d84ffff" } } });
+  ruBot.enqueueEvent({ type: "signal", payload: { signal: "DOWN", size: "5.00" } });
+  ruBot.enqueueEvent({ type: "halt", payload: {} });
+  ruBot.notifyDesktop(true);
+  ruBot.notifyDesktop(false);
+  assert.deepEqual(texts(ruStore), [
+    "Торговля: остановлена", "Торговля: работает", "Торговля: на паузе · ждём окончательный результат раунда",
+    "Ордер: DOWN · $5.000000 · исполнен по 0.48515 · комиссия $0.18020",
+    "Расчёт: DOWN · минус · итог $-5.18 · комиссия $0.180200\nСетап: 2 ема · v2 · изменён · d529afb29d84",
+    "Сигнал на вход: DOWN · $5.00",
+    "Остановка защитой: торговля остановлена. Проверьте состояние в приложении: из Telegram защиту не снять.",
+    "Приложение на ПК снова на связи. Торгует по-прежнему сервер.",
+    "Приложение на ПК отключилось. На сервер это не влияет: он работает как работал. Управление — здесь, в Telegram.",
+  ]);
+  const seen = texts(ruStore).length;
+  await ruBot.processUpdate(privateMessage(1, "111", "/status"));
+  await ruBot.processUpdate(privateMessage(2, "111", "/balance"));
+  await ruBot.processUpdate(privateMessage(3, "111", "/start"));
+  await ruBot.processUpdate(privateMessage(4, "111", "/stop"));
+  await ruBot.processUpdate(privateMessage(5, "111", "/new"));
+  await ruBot.processUpdate(privateMessage(6, "111", "/mode auto"));
+  await ruBot.processUpdate(privateMessage(7, "111", "/strategy"));
+  await ruBot.processUpdate(privateMessage(8, "111", "/settings"));
+  await ruBot.processUpdate(privateMessage(9, "111", "/menu"));
+  await ruBot.processUpdate(privateMessage(10, "111", "/nonsense"));
+  await ruBot.processUpdate(privateMessage(11, "222", "/status"));
+  const replies = ruStore.read().outbox.slice(seen);
+  assert.equal(replies[0].text, "Исполнитель: сервер · остановлена · торговля остановлена\nРежим: Авто\nСтратегия: SMA 200/20\n"
+    + "Баланс: $47.25 · кошелёк Polymarket\nСерия: шаг 2 из 6 · убыток $4\nПозиция: нет\nПауза: нет");
+  assert.equal(replies[1].text, "Баланс: $47.25 · кошелёк Polymarket");
+  assert.equal(replies[2].text, "Старт на реальные деньги: SMA 200/20 · базовая ставка $5.00 · предел ставки не задан. Подтвердите за 60 секунд.");
+  assert.equal(replies[2].keyboard[0][0].text, "Подтвердить старт на реальные деньги");
+  assert.match(replies[2].keyboard[0][0].callback_data, /^confirm:[a-f0-9]{24}$/, "the button still carries its action");
+  assert.equal(replies[3].text, "Остановлено. Состояние: остановлена.");
+  assert.equal(replies[5].text, "Режим: Авто. Торговля не запускалась.");
+  assert.equal(replies[6].text, "Стратегия: sma200_20\nДоступны: sma200_20");
+  for (const row of replies) {
+    const prose = row.text.replace(/\/[a-z]+/g, "");                 // the commands themselves stay as typed
+    assert.ok(/[А-Яа-я]/.test(prose) && !/\b(?:the|is|not|refused|Use|Choose|status|Trading)\b/.test(prose), `left in English: ${row.text}`);
+    for (const key of (row.keyboard || []).flat()) {
+      if (!key.callback_data.startsWith("strategy:")) assert.ok(/[А-Яа-я]/.test(key.text), `button left in English: ${key.text}`);
+    }
+  }
+  const sentTest = [];
+  await TelegramBot.testMessage(TOKEN, "111", async (method, payload) => { sentTest.push(payload.text); return { id: 1, username: "b" }; }, true);
+  assert.equal(sentTest.at(-1), "Vespera: проверка Telegram — сообщения доходят.");
+
+  // The balance line. Paper is the virtual book; Auto is the Polymarket wallet; a virtual number is never given out as the
+  // wallet's. (The customer asked /status after the server restarted and got the demo $1005.13 for his real wallet.)
+  async function ask(snapshot, { ru = false, command = "/status" } = {}) {
+    const askStore = createStore();
+    askStore.write({ ...askStore.read(), token: TOKEN, enabled: true, admins: ["111"] });
+    const askHost = fakeHost(snapshot);
+    if (ru) askHost.engine = { settings: { locale: "ru" } };
+    await bot(askStore, askHost).processUpdate(privateMessage(1, "111", command));
+    return askStore.read().outbox.at(-1).text;
+  }
+  const demo = { paper: { balance: "1005.13", openBet: null } };
+  const paperBook = { ok: true, value: "1005.13", source: "paper", pulsing: false };
+
+  assert.match(await ask({ ...demo, mode: "paper", book: "paper", liveBalance: paperBook }), /\nBalance: \$1005\.13 · paper\n/, "Paper shows its virtual book, labelled");
+  const restarted = await ask({ ...demo, liveBalance: paperBook });          // an engine that has not read the wallet yet
+  assert.match(restarted, /\nBalance: checking\n/);
+  assert.ok(!restarted.includes("1005.13"), "a restarted Auto session does not report the paper book as the wallet");
+  assert.equal(await ask({ ...demo, liveBalance: paperBook }, { command: "/balance" }), "Balance: checking");
+  assert.equal(await ask({ ...demo, liveBalance: { ok: false, value: "0.00", source: "live", pulsing: true, reason: "checking" } }, { command: "/balance" }), "Balance: checking");
+  const unreadable = await ask({ ...demo, liveBalance: { ok: false, value: "0.00", source: "live", pulsing: true, reason: "no_balance" } });
+  assert.match(unreadable, /\nBalance: unavailable \(no_balance\)\n/, "an unreadable wallet is not shown as $0.00");
+  assert.ok(!unreadable.includes("0.00"));
+  assert.equal(await ask({ liveBalance: { ok: true, value: "47.25", source: "live", pulsing: false, stale: true, reason: "no_balance", at: 1 } }, { command: "/balance" }),
+    "Balance: $47.25 · wallet · last known");
+  const dry = await ask({ ...demo, book: "dry", settings: { dryRun: true, baseUsd: "5.00" } });
+  assert.match(dry, /\nMode: auto \(dry run\)\nStrategy: SMA 200\/20\nBalance: \$47\.25 · wallet\nDry-run account: \$1005\.13\nSeries:/, "a dry run shows the wallet and, apart, its virtual account");
+  assert.equal(await ask({ ...demo, book: "dry", settings: { dryRun: true, baseUsd: "5.00" } }, { command: "/balance" }), "Balance: $47.25 · wallet\nDry-run account: $1005.13");
+
+  assert.match(await ask({ ...demo, liveBalance: paperBook }, { ru: true }), /\nБаланс: проверяю…\n/);
+  assert.equal(await ask({ ...demo, liveBalance: { ok: false, value: "0.00", source: "live", pulsing: true, reason: "no_balance" } }, { ru: true, command: "/balance" }), "Баланс: недоступен (no_balance)");
+  assert.equal(await ask({ ...demo, book: "dry", settings: { dryRun: true, baseUsd: "5.00" } }, { ru: true, command: "/balance" }),
+    "Баланс: $47.25 · кошелёк Polymarket\nПробный счёт (виртуальный): $1005.13");
+  assert.equal(await ask({ ...demo, mode: "paper", book: "paper", liveBalance: paperBook }, { ru: true, command: "/balance" }), "Баланс: $1005.13 · виртуальный (Пейпер)");
+  assert.equal(await ask({ liveBalance: { ok: true, value: "47.25", source: "live", pulsing: false, stale: true, at: 1 } }, { ru: true, command: "/balance" }),
+    "Баланс: $47.25 · кошелёк Polymarket · последнее известное");
+
+  // "Check order" books an unknown order only on the venue's proof and says what it found.
+  async function check(answer, { ru = true, via = "button" } = {}) {
+    const checkStore = createStore();
+    checkStore.write({ ...checkStore.read(), token: TOKEN, enabled: true, admins: ["111"] });
+    const checkHost = fakeHost();
+    const plain = checkHost.call.bind(checkHost);
+    checkHost.call = async (method, args) => (method === "reconcilePendingOrder" ? (checkHost.calls.push({ method, args }), answer) : plain(method, args));
+    if (ru) checkHost.engine = { settings: { locale: "ru" } };
+    await bot(checkStore, checkHost).processUpdate(via === "button" ? callback(1, "111", "action:check") : privateMessage(1, "111", "/check"));
+    return { text: checkStore.read().outbox.at(-1).text, calls: checkHost.calls.map((c) => c.method) };
+  }
+  const booked = await check({ ok: true, kind: "filled", clientOrderId: "2026-11-26-5m-1795678500000-UP-1",
+    fill: { side: "UP", shares: 9.507585, sizeUsd: "3.993186", price: 0.42000003 }, state: { status: "paused" } });
+  assert.deepEqual(booked.calls, ["reconcilePendingOrder"]);
+  assert.match(booked.text, /^Ордер подтверждён Polymarket: UP 9\.51 @ 0\.42 \(\$3\.99\)/);
+  const unproven = await check({ ok: false, reason: "order_fill_unproven", clientOrderId: "c-1" }, { via: "command" });
+  assert.match(unproven.text, /не подтверждён Polymarket \(order_fill_unproven\)\. Ничего не записано/);
+  assert.equal((await check({ ok: false, reason: "no_pending_order" }, { ru: false })).text, "No unresolved order.");
+  const menuRows = new TelegramBot({ store: createStore(), host: { engine: { settings: { locale: "ru" } } }, getOwner: () => ({ owner: "server" }) })._menuKeyboard("111");
+  assert.ok(menuRows.flat().some((b) => b.text === "Проверить ордер" && b.callback_data === "action:check"));
 
   for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   console.log("telegram bot tests ok");

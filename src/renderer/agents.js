@@ -208,7 +208,7 @@
       h("div", { class: "ag-title" }, h("h2", null, say("Агенты", "Agents")), h("span", { class: `ag-chip ${chip[1]}` }, chip[0])),
       h("div", { class: "ag-sub" }, say("Бумажная торговля на Polymarket — реальные деньги не используются", "Paper trading on Polymarket — no real money is used") + (where ? ` · ${where}` : "")
         + (s && s.proxy && s.proxy.on ? ` · ${say("Polymarket через прокси", "Polymarket via the proxy")}` : "")),
-      h("button", { class: "orb sm ag-close", type: "button", title: say("Закрыть", "Close"), on: { click: () => close() } }, "✕"));
+      h("button", { class: "orb sm ag-close", type: "button", title: say("Закрыть", "Close"), "aria-label": say("Закрыть", "Close"), on: { click: () => close() } }, "✕"));
   }
 
   function topEl() {
@@ -273,7 +273,7 @@
 
   function tabsEl() {
     if (!ui.s || ui.s.ok === false || ui.s.error) return h("div");
-    return h("div", { class: "ag-tabs", role: "tablist" }, TABS.map(([id, label]) => h("button", { type: "button", class: ui.tab === id ? "on" : "", role: "tab",
+    return h("div", { class: "ag-tabs", role: "tablist" }, TABS.map(([id, label]) => h("button", { type: "button", class: ui.tab === id ? "on" : "", role: "tab", "aria-selected": String(ui.tab === id),
       on: { click: () => { if (ui.tab === id) return; ui.tab = id; ui.resetAsk = false; ui.v2Ask = false; if (id === "report") loadReport(); paint(); } } }, pick(label))));
   }
 

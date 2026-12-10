@@ -1,5 +1,6 @@
 "use strict";
 
+const { remoteAiCommandTimeoutMs } = require("../shared/aiLimits");
 const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
@@ -16,7 +17,8 @@ const METHODS = new Set([
   "aiStatus", "aiConfigure", "aiModels", "aiRecommend", "aiCreateSetup", "aiBacktest", "aiLocalPull",
   "researchStatus", "runBacktest", "startPaperRuns", "stopPaperRun", "researchReport", "exportResearch",
   "listSetups", "saveSetup", "applySetup", "copySetup", "importSetup", "exportSetup",
-  "inspectPendingOrder", "resolvePendingOrder", "reconcileFinalSettlement",
+  "renameSetup", "deleteSetup",
+  "inspectPendingOrder", "resolvePendingOrder", "reconcilePendingOrder", "reconcileFinalSettlement",
   "snapshot", "warmChart", "start", "stop", "setMode", "confirmLot", "ping", "connect", "testOrder",
   "deriveKeys", "setStrategy", "resetPaper", "getSettings", "saveSettings", "exportCsv", "depositAssets",
   "depositAddress", "depositStatus",
@@ -35,10 +37,19 @@ const DEFINITE_REFUSALS = new Set([
   "ai_recommendation_not_found", "ai_recommendation_exists", "ai_setup_ref_invalid", "setup_not_found",
   "ai_local_url_denied", "ai_local_hardware_insufficient",
 ]);
-// Research, setup and agents methods only touch virtual books and the setup library, never the venue.
+// These AI-only outcomes are known even after provider I/O. A charge may still
+// have occurred; report the safe reason without retrying or exposing provider text.
+const AI_PROVIDER_FAILURES = new Set([
+  "ai_provider_auth_failed", "ai_provider_unavailable", "ai_provider_rejected",
+  "ai_provider_invalid_json", "ai_timeout", "ai_rate_limited", "ai_models_invalid",
+  "ai_context_too_small", "ai_prompt_too_large", "ai_response_invalid",
+  "ai_response_invalid_json", "ai_response_invalid_patch", "ai_response_secret_echo", "ai_response_too_large",
+]);
+// Research, setup and paper-agent methods only touch virtual books and the setup library, never the venue.
 const VIRTUAL_METHODS = new Set([
   "runBacktest", "startPaperRuns", "stopPaperRun", "researchStatus", "researchReport", "exportResearch",
   "listSetups", "saveSetup", "applySetup", "copySetup", "importSetup", "exportSetup",
+  "renameSetup", "deleteSetup",
   "agentsStatus", "agentsConfigure", "agentsStart", "agentsStop", "agentsKill", "agentsResume", "agentsAgent",
   "agentsReport", "agentsRing", "agentsReset",
 ]);
@@ -261,6 +272,8 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
   // warm-up and auto-resume emit "stopped" snapshots before start() runs.
   let engineSeenRunning = false;
   let telegramBot = null;
+  // Start answered «the final result of a trade is awaited»: the engine goes on by itself after it
+  const awaitingFinal = (result) => /^final_settlement_pending/.test(String((result && result.reason) || ""));
   const serialize = (work) => {
     const result = queue.then(work, work);
     queue = result.catch(() => {});
@@ -284,7 +297,8 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
       if (activeHost?.telegramBot !== telegramBot) telegramBot?.enqueueEvent(event);
     } catch { /* Telegram delivery is isolated from Engine events */ }
     const status = typeof event.payload === "string" ? event.payload : state && state.status;
-    const venueDown = status === "venue_down" || (status === "paused" && state && /^venue_down:/.test(state.pauseReason || ""));
+    // a pause that ends by itself keeps the wish to run: the venue is down, or the final result of a trade is awaited
+    const venueDown = status === "venue_down" || (status === "paused" && state && /^(venue_down|final_settlement_pending):/.test(state.pauseReason || ""));
     const explicitStatus = event.type === "status" && typeof event.payload === "string";
     if (!closing && status && ["stopped", "halt", "paused", "daily_limit"].includes(status) && !venueDown && owner.desiredRunning &&
         (explicitStatus || engineSeenRunning)) {
@@ -484,9 +498,12 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
       if (req.method !== "POST") throw new ServiceError("not_found", 404);
       const max = ["/v1/activate", "/v1/reset", "/v1/reset/local-ready"].includes(url.pathname) ? MAX_BUNDLE + 128 * 1024 : MAX_BODY;
       const body = await readBody(req, max);
-      if (url.pathname === "/v1/heartbeat") return send(res, 200, await authorizedSerial(req, async () => {
+      if (url.pathname === "/v1/heartbeat") {
+        // Not queued behind commands: a long command (start, chart warm-up, research) must not make the desktop look
+        // disconnected. The check and the update below run without an await, so they see one consistent owner.
+        authorize(req);
         const id = deviceId(body);
-        if (!owner.deviceId || owner.deviceId !== id) return { ok: true, connected: false };
+        if (!owner.deviceId || owner.deviceId !== id) return send(res, 200, { ok: true, connected: false });
         const wasConnected = owner.owner === "server" && owner.lastSeenAt != null && now() - owner.lastSeenAt <= 30_000;
         owner.lastSeenAt = now();
         saveOwner();
@@ -494,8 +511,8 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
           desktopWasConnected = true;
           telegramBot?.notifyDesktop(true);
         }
-        return { ok: true, connected: owner.owner === "server" };
-      }));
+        return send(res, 200, { ok: true, connected: owner.owner === "server" });
+      }
       if (url.pathname === "/v1/device-enroll") return send(res, 200, await authorizedSerial(req, async () => {
         const device = deviceId(body), proof = body.deviceProof;
         if (owner.owner !== "local" || owner.deviceId !== device || owner.resetPending) throw new ServiceError("owner_device_mismatch", 409);
@@ -541,7 +558,7 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
       }));
       if (url.pathname === "/v1/command") return send(res, 200, await (["aiModels", "aiRecommend", "aiLocalPull"].includes(body.method) ? (work) => { authorize(req); return work(); } : (work) => authorizedSerial(req, work))(async () => {
         const id = requestId(body);
-        if (owner.resetPending && !["stop", "inspectPendingOrder", "resolvePendingOrder", "reconcileFinalSettlement"].includes(body.method)) throw new ServiceError("reset_in_progress", 409);
+        if (owner.resetPending && !["stop", "inspectPendingOrder", "resolvePendingOrder", "reconcilePendingOrder", "reconcileFinalSettlement"].includes(body.method)) throw new ServiceError("reset_in_progress", 409);
         const device = deviceId(body);
         if (owner.deviceId !== device) throw new ServiceError("owner_device_mismatch", 409);
         if (owner.owner !== "server") throw new ServiceError("not_server_owner", 409);
@@ -549,6 +566,8 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
         if (!Array.isArray(body.args || [])) throw new ServiceError("invalid_arguments");
         beginRequest(id, `command:${body.method}`, device);
         const args = stripProxy(body.method, body.args || []);
+        const aiTimeout = remoteAiCommandTimeoutMs(body.method);
+        if (aiTimeout !== null) res.setTimeout(aiTimeout);
         try {
           const result = await activeHost.call(body.method, args);
           if (["telegramConfigure", "telegramDisconnect"].includes(body.method)) {
@@ -562,16 +581,28 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
           }
           refreshRedactions();
           if (body.method === "start") {
-            owner.desiredRunning = Boolean(result && result.ok);
+            owner.desiredRunning = Boolean(result && (result.ok || awaitingFinal(result)));
             saveOwner();
           } else if (body.method === "stop") {
             owner.desiredRunning = false;
             saveOwner();
           }
           finishRequest(id);
-          return clean(safeResult, 0, redactions);
+          const cleaned = clean(safeResult, 0, redactions);
+          // The desktop must return this public venue hash to explicitly confirm recovery.
+          // Keep the generic key scrubber everywhere else, including logs and snapshots.
+          if (body.method === "inspectPendingOrder" && safeResult?.ok &&
+              ["canceled_unfilled", "filled"].includes(safeResult.kind)) {
+            const orderId = safeResult.evidence?.orderId;
+            if (typeof orderId === "string" && /^0x[a-f0-9]{64}$/i.test(orderId) &&
+                !redactions.some(secret => secret.length >= 4 && orderId.toLowerCase().includes(secret.toLowerCase()))) {
+              cleaned.evidence.orderId = orderId;
+              if (safeResult.order?.orderId === orderId && cleaned.order) cleaned.order.orderId = orderId;
+            }
+          }
+          return cleaned;
         } catch (error) {
-          if (isDefiniteRefusal(body.method, error)) {
+          if (isDefiniteRefusal(body.method, error) || (aiTimeout !== null && AI_PROVIDER_FAILURES.has(error?.code))) {
             finishRequest(id);
             throw new ServiceError(error.code, 409);
           }
@@ -729,7 +760,7 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
       try {
         const result = await activeHost.call("start", [{ confirmLive: true }]);
         // Same rule as an explicit Start: a resumed run stays resumable after the next restart.
-        owner.desiredRunning = Boolean(result && result.ok);
+        owner.desiredRunning = Boolean(result && (result.ok || awaitingFinal(result)));
       } catch { owner.desiredRunning = false; }
       saveOwner();
     });

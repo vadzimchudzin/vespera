@@ -139,6 +139,7 @@ const ROUTES = {
   "research:start": "startPaperRuns", "research:stop": "stopPaperRun", "research:report": "researchReport",
   "setups:list": "listSetups", "setups:save": "saveSetup",
   "setups:apply": "applySetup", "setups:copy": "copySetup",
+  "setups:rename": "renameSetup", "setups:delete": "deleteSetup",
   "risk:inspectOrder": "inspectPendingOrder", "risk:resolveOrder": "resolvePendingOrder",
   "risk:finalSettlement": "reconcileFinalSettlement",
   "engine:snapshot": "snapshot", "engine:warmChart": "warmChart", "engine:start": "start",
@@ -154,7 +155,17 @@ const ROUTES = {
   "agents:agent": "agentsAgent", "agents:report": "agentsReport", "agents:ring": "agentsRing", "agents:reset": "agentsReset",
 };
 for (const [channel, method] of Object.entries(ROUTES)) {
-  ipcMain.handle(channel, (_e, ...args) => router.dispatch(method, args));
+  ipcMain.handle(channel, async (_e, ...args) => {
+    try { return await router.dispatch(method, args); }
+    catch (error) {
+      // Electron serializes thrown errors as generic failures in the AI panel.
+      // Return only a structured code, never provider text, headers or credentials.
+      if (channel.startsWith("ai:") && typeof error?.code === "string" && /^(?:ai_[a-z0-9_]{1,60}|setup_not_found)$/.test(error?.code || "")) {
+        return { ok: false, reason: error.code };
+      }
+      throw error;
+    }
+  });
 }
 ipcMain.handle("research:export", async (_e, input) => {
   const result = await router.dispatch("exportResearch", [input || {}]);

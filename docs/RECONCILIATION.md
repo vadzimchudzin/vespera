@@ -18,7 +18,10 @@ with matching order identity and execution evidence is restored as a durable
 fills are restored using actual filled amount, shares, price, and fee. A
 not-found response, API outage, mismatch, malformed fill, or missing evidence
 leaves the marker blocked. Successful resolution leaves trading stopped and
-requires an explicit Start.
+requires an explicit Start. For resting entries, a cancellation receipt alone
+does not prove zero fills. If the final order read cannot confirm an unfilled
+terminal status and confirmed trades cannot prove a fill, Auto pauses with the
+pending lock intact rather than skipping the round.
 
 Inspection calls authenticated `GET /data/order/{orderID}` and
 `GET /data/trades?id=...&maker_address=...`. It checks the wallet, token, order
@@ -36,15 +39,28 @@ poller asks the broker for the authoritative Polymarket outcome; unresolved
 results survive restart and polling is independent of Stop. Once resolved, a
 single durable `settled` row tagged `settlementStatus: "final"` and
 `settlementSource: "polymarket"` applies the actual outcome to P&L and risk.
-This deliberately waits rather than replaying later trades after a correction.
+The authoritative outcome determines whether remaining shares pay out. The
+whole position's net P&L, including confirmed partial sales and fees,
+determines the ladder result. This deliberately waits rather than replaying
+later trades after a correction.
 Finality requires `closed: true`, `umaResolutionStatus: "resolved"`, exact
 binary 0/1 prices and the original held token in the requested round. A closed
-market, a proposed result or a quote of 0.99 alone is not proof. The current
-implementation stops the trading session when waiting; finalization does not
-automatically Start it. Review the result/series and explicitly resume.
+market, a proposed result or a quote of 0.99 alone is not proof. The trading
+session is paused while waiting (`final_settlement_pending`): no new entry is
+made before the real result is applied to P&L and the series. If the session
+was trading when the wait began — or Start was asked (with the real-money
+confirmation) during the wait, as the server does after a restart — it starts
+again by itself once the final result is in, through the ordinary Start with
+all of its checks (halt, daily limit, proxy, region, candle source). It does
+not start again after an explicit Stop, a series halt, another pause or a
+failed settlement; a refused resume is logged as `auto_resume_refused` and
+notified. The server keeps its restart intent through this pause.
 After bounded failure the durable provisional position remains blocked; a
 later reconciliation attempt or restart can resume checks. Paper and dry-run
-settlement retain their immediate Binance behavior.
+settlement still uses the Binance candle immediately. If the result cannot be
+checkpointed, the position and ladder remain unchanged and trading pauses. A
+result already saved in the checkpoint is not reapplied after an audit-log
+append failure or restart.
 
 The Engine exposes `finalPending` in snapshots. Consumers must display it as
 unresolved, not as a win/loss. Live statistics and exports exclude explicitly
@@ -59,3 +75,14 @@ that identity are not guessed and can remain blocked. Secrets encrypted in the
 new format cannot be read by old binaries: rollback means stopping both sides
 and restoring a compatible complete backup, not installing the old application
 against the new data directory.
+
+### Confirmed cancellation without a fill
+
+If the venue returns the exact saved buy order (hash, maker, token and side),
+a final canceled status, an explicit zero matched quantity and an explicit
+empty associated-trades list, the Desk reconciliation panel offers **Release
+canceled order**. Confirming rechecks the evidence before saving the release.
+A timeout, missing order, missing trade list, or conflicting fill evidence
+keeps the lock. The release does not submit another order, book a position,
+change the ladder, or start trading. If clearing the pending file fails after
+the release has been saved, the same reconciliation can be retried after restart.

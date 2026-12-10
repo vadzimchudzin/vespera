@@ -6,7 +6,22 @@
  */
 
 const assert = require("assert");
+const { execFileSync } = require("child_process");
+const fs = require("fs");
+const https = require("https");
 const net = require("net");
+const path = require("path");
+
+const certPath = path.join(__dirname, "fixtures/proxy-test-cert.pem");
+const keyPath = path.join(__dirname, "fixtures/proxy-test-key.pem");
+// Trust only the loopback fixture in a child; Node reads this setting at startup.
+if (process.argv[2] !== "--with-fixture-ca") {
+  execFileSync(process.execPath, [__filename, "--with-fixture-ca"], {
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: certPath },
+    stdio: "inherit",
+  });
+  process.exit(0);
+}
 const {
   ClobClient,
   setProxy,
@@ -18,9 +33,11 @@ const {
 
 /**
  * Minimal SOCKS5 server (RFC 1928/1929). `decide({ atyp, host })` returns the
- * reply code; on 0 it grants and closes, which is enough to prove the route.
+ * reply code; on 0 it grants and either forwards to the loopback TLS fixture
+ * or resets after the TLS client sends data, so the test can exercise a
+ * failure after CONNECT.
  */
-function socksServer({ decide, auth = null }) {
+function socksServer({ decide, auth = null, forwardPort = null }) {
   const seen = [];
   const server = net.createServer((sock) => {
     sock.on("error", () => {});
@@ -36,7 +53,20 @@ function socksServer({ decide, auth = null }) {
         else host = "ipv6";
         seen.push({ atyp, host });
         const rep = decide({ atyp, host });
-        sock.end(Buffer.from([5, rep, 0, 1, 0, 0, 0, 0, 0, 0]));
+        const reply = Buffer.from([5, rep, 0, 1, 0, 0, 0, 0, 0, 0]);
+        if (rep !== 0) return sock.end(reply);
+        if (forwardPort === null) {
+          sock.write(reply);
+          sock.once("data", () => sock.resetAndDestroy());
+          return;
+        }
+        const upstream = net.connect(forwardPort, "127.0.0.1", () => {
+          sock.write(reply);
+          sock.pipe(upstream).pipe(sock);
+        });
+        upstream.on("error", () => sock.destroy());
+        upstream.on("close", () => sock.destroy());
+        sock.on("close", () => upstream.destroy());
       };
       if (!auth) return sock.once("data", onRequest);
       sock.once("data", (cred) => {
@@ -56,39 +86,97 @@ function socksServer({ decide, auth = null }) {
 const TARGET = "https://localhost:9/time";
 const REFUSED = 5;
 
+function httpsFixture({ dropOrder = false } = {}) {
+  const received = [];
+  const server = https.createServer({ key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) }, (req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      received.push({ method: req.method, path: req.url, body });
+      if ((dropOrder && req.method === "POST" && req.url === "/order") || (req.url === "/read/drop-once" && received.length === 1)) {
+        req.socket.destroy(); // All request bytes were read, but the client has no response.
+        return;
+      }
+      res.setHeader("Connection", "close");
+      res.end(JSON.stringify({ received: true }));
+    });
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => {
+    const port = server.address().port;
+    resolve({ server, port, baseUrl: `https://localhost:${port}`, received });
+  }));
+}
+
 (async () => {
   // ── socks5:// goes to the proxy by name first (remote DNS) ────────────────
   {
     const { server, seen, port } = await socksServer({ decide: () => 0 });
     setProxy(`socks5://127.0.0.1:${port}`);
     const res = await requestJson(TARGET, { timeoutMs: 3000 });
-    assert.strictEqual(seen[0].atyp, 3, "host name is handed to the proxy");
-    assert.strictEqual(seen[0].host, "localhost");
-    assert.strictEqual(seen.length, 1, "no fallback when the proxy opens the tunnel");
-    assert.ok(res.networkError && !/Socks5 proxy rejected/.test(res.networkError), "past the SOCKS handshake");
+    assert.deepStrictEqual(seen, [
+      { atyp: 3, host: "localhost" },
+      { atyp: 3, host: "localhost" },
+    ], "the TLS reset retries GET on the same route, without IPv4 fallback");
+    assert.strictEqual(currentProxy().route, "remote");
+    assert.strictEqual(res.errorCode, "proxy_dropped", res.raw);
     server.close();
   }
 
-  // ── proxy refuses the name (IPv6 / DNS trouble): IPv4 fallback, then sticky ─
+  // ── actual HTTPS requests through the local SOCKS server ──────────────────
   {
-    const { server, seen, port } = await socksServer({ decide: ({ atyp }) => (atyp === 3 ? REFUSED : 0) });
-    setProxy(`socks5://127.0.0.1:${port}`);
-    await requestJson(TARGET, { timeoutMs: 3000 });
-    assert.deepStrictEqual(seen.map((s) => s.atyp), [3, 1], "name refused, IPv4 tried");
-    assert.strictEqual(seen[1].host, "127.0.0.1", "fallback resolves IPv4 only");
-    assert.strictEqual(currentProxy().route, "ipv4", "working route remembered");
-    await requestJson(TARGET, { timeoutMs: 3000 });
-    assert.deepStrictEqual(seen.map((s) => s.atyp), [3, 1, 1], "next call goes straight to IPv4");
-    server.close();
-  }
-
-  // ── the fallback also covers POST: a refused handshake sent no bytes ─────
-  {
-    const { server, seen, port } = await socksServer({ decide: ({ atyp }) => (atyp === 3 ? REFUSED : 0) });
+    const fixture = await httpsFixture();
+    const { server, seen, port } = await socksServer({
+      decide: ({ atyp }) => (atyp === 3 ? REFUSED : 0),
+      forwardPort: fixture.port,
+    });
     setProxy(`socks5h://127.0.0.1:${port}`);
-    await requestJson(TARGET, { method: "POST", body: { a: 1 }, timeoutMs: 3000 });
-    assert.strictEqual(seen.length, 2, "POST retried only across the refused handshake");
-    server.close();
+    const body = { order: { tokenId: "42" } };
+    const order = { method: "POST", path: "/order", body: JSON.stringify(body) };
+    try {
+      // A refused CONNECT sends no HTTP bytes. Trying the IPv4 route is safe.
+      const posted = await requestJson(`${fixture.baseUrl}/order`, { method: "POST", body, timeoutMs: 3000 });
+      assert.strictEqual(posted.ok, true, posted.raw);
+      assert.deepStrictEqual(fixture.received, [order], "only the accepted route delivered the order");
+      assert.deepStrictEqual(seen.map((s) => s.atyp), [3, 1], "name refused, IPv4 tried");
+      assert.strictEqual(seen[1].host, "127.0.0.1", "fallback resolves IPv4 only");
+      assert.strictEqual(currentProxy().route, "ipv4", "working route remembered");
+      const read = await requestJson(`${fixture.baseUrl}/time`, { timeoutMs: 3000 });
+      assert.strictEqual(read.ok, true, read.raw);
+      assert.deepStrictEqual(seen.map((s) => s.atyp), [3, 1, 1], "next call goes straight to IPv4");
+    } finally {
+      server.close();
+      fixture.server.close();
+    }
+  }
+
+  {
+    const fixture = await httpsFixture({ dropOrder: true });
+    const { server, seen, port } = await socksServer({ decide: () => 0, forwardPort: fixture.port });
+    setProxy(`socks5h://127.0.0.1:${port}`);
+    try {
+      // The read may be retried once after the server drops the response,
+      // but both tunnels must use the original, remote DNS route.
+      const read = await requestJson(`${fixture.baseUrl}/read/drop-once`, { timeoutMs: 3000 });
+      assert.strictEqual(read.ok, true, read.raw);
+      assert.deepStrictEqual(fixture.received.map((req) => req.method), ["GET", "GET"]);
+      assert.deepStrictEqual(seen.map((s) => s.atyp), [3, 3]);
+      assert.strictEqual(currentProxy().route, "remote");
+
+      const body = { order: { tokenId: "42" } };
+      const posted = await requestJson(`${fixture.baseUrl}/order`, { method: "POST", body, timeoutMs: 3000 });
+      assert.strictEqual(posted.ok, false);
+      assert.strictEqual(posted.status, 0, "the client got no HTTP response");
+      assert.strictEqual(posted.errorCode, "proxy_dropped", posted.raw);
+      assert.deepStrictEqual(fixture.received.filter((req) => req.method === "POST"), [
+        { method: "POST", path: "/order", body: JSON.stringify(body) },
+      ], "the first attempt delivered the full POST and no duplicate reached the server");
+      assert.deepStrictEqual(seen.map((s) => s.atyp), [3, 3, 3], "no second tunnel for an ambiguous POST");
+      assert.strictEqual(currentProxy().route, "remote");
+    } finally {
+      server.close();
+      fixture.server.close();
+    }
   }
 
   // ── proxy cannot reach Polymarket on any route: clear code, both reasons ──
@@ -110,7 +198,7 @@ const REFUSED = 5;
     assert.strictEqual(bad.errorCode, "proxy_auth", bad.networkError);
     assert.ok(!currentProxy().url.includes("wrong"), "password never echoed");
     setProxy(`socks5://u:p@127.0.0.1:${port}`);
-    await requestJson(TARGET, { timeoutMs: 3000 });
+    await requestJson(TARGET, { method: "POST", timeoutMs: 3000 });
     assert.strictEqual(seen.length, 1, "right login reaches CONNECT");
     server.close();
   }
