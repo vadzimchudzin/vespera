@@ -2420,7 +2420,26 @@ details.adv[open] > summary {
 }
 .research-version-list input[type="checkbox"] { width: 1rem; height: 1rem; flex: none; }
 
+/* Feedback can wrap below the actions without splitting the three-button row. */
+.settings-footer-actions {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  flex: 1 0 100%;
+  min-width: 0;
+  padding-inline-end: 4px;
+}
 #settingsDone { margin-inline-start: auto; }
+#panel .settings-footer-actions > button { padding-inline: clamp(8px, 1.3vw, 16px); }
+#panel .modal-close-action {
+  background: color-mix(in srgb, var(--danger) 18%, var(--fill-strong));
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--hair));
+}
+#panel .modal-close-action:not(:disabled):hover {
+  background: color-mix(in srgb, var(--danger) 28%, var(--fill-strong));
+}
+#panel .settings-footer-actions[hidden], #panel .settings-footer-actions > button[hidden],
+#panel button:is(.ok, .ghost)[hidden] { display: none; }
 #panelClose:focus-visible, #sheetClose:focus-visible, #btnClose:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
@@ -2477,15 +2496,20 @@ details.adv[open] > summary {
   text-align: center;
 }
 #panel button:is(.ok, .ghost):disabled:not([aria-busy="true"]) { cursor: not-allowed; }
-#panel button.ghost:not(.danger, :disabled):hover {
+#panel button.ghost:not(.danger, .modal-close-action, :disabled):hover {
   background: var(--select-hover);
 }
 
 /* Shared dialog actions use the theme's own glass palette and system font. */
 #panel button:is(.ok, .ghost) {
+  display: inline-grid;
+  place-items: center;
+  min-height: 40px;
+  padding: 8px 16px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: 0;
-  border-radius: 12px;
+  border-radius: 999px;
 }
 #panel button.ok:not(.danger) {
   background-color: color-mix(in srgb, var(--accent) 78%, #151519);
@@ -2521,23 +2545,23 @@ details.adv[open] > summary {
 #panel :is(.settings-tabs, .settings-group .seg, #entryStyleRow) > button {
   min-width: 0;
   border: 1px solid transparent;
-  border-radius: 11px;
+  border-radius: 999px;
   color: var(--muted);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.25;
   overflow-wrap: anywhere;
 }
 #panel :is(.settings-tabs, .settings-group .seg, #entryStyleRow) > button:not(.on):hover {
-  background: var(--select-hover);
+  background: var(--fill);
   color: var(--ink);
 }
 #panel :is(.settings-tabs, .settings-group .seg, #entryStyleRow) > button.on {
-  background: color-mix(in srgb, var(--apple) 17%, var(--fill-strong));
-  border-color: color-mix(in srgb, var(--apple) 53%, var(--hair));
+  background: color-mix(in srgb, var(--ink) 19%, transparent);
+  box-shadow: none;
   color: var(--ink);
 }
 #panel :is(.settings-tabs, .settings-group .seg, #entryStyleRow) > button:focus-visible {
-  outline: 2px solid var(--apple);
+  outline: 2px solid var(--muted);
   outline-offset: 1px;
 }
 #settingsGroup-stakes .toggle-row { flex-wrap: wrap; gap: 6px 12px; }
@@ -2545,14 +2569,14 @@ details.adv[open] > summary {
   display: inline-flex;
   align-self: flex-start;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: 0;
   max-width: 100%;
   padding: 4px;
   border: 1px solid var(--hair);
-  border-radius: 16px;
+  border-radius: 999px;
   background: var(--fill);
 }
-#panel :is(#sizingSeg, #entryStyleRow) > button { padding: 7px 10px; }
+#panel :is(#sizingSeg, #entryStyleRow) > button { padding: 8px 11px; }
 
 /* Keep native popup and input behavior; reuse the Stakes input surfaces. */
 #panel :is(#settingsGroup-stakes, #setupEditorFields) :is(input:not([type="range"]), textarea, select) {
@@ -2568,8 +2592,8 @@ details.adv[open] > summary {
 html[data-theme="glass-light"] #setupEditorFields option { background: #fff; color: #1c1c1e; }
 html[data-theme="glass-blue"] #setupEditorFields option { background: #0c1c3e; }
 #setupEditorFields select:focus {
-  border-color: color-mix(in srgb, var(--apple) 60%, transparent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--apple) 18%, transparent);
+  border-color: color-mix(in srgb, var(--muted));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 12%, transparent);
 }
 /* A market entry has no limit-order hold time. */
 #holdSecondsField[hidden] { display: none; }

@@ -3265,7 +3265,7 @@
             <p class="hint settings-setup-message" id="setupEditorStatus" role="status" hidden></p>
             <div class="settings-button-row">
               <button type="button" class="ghost" id="setupEditSave">${t("setupEditSave")}</button>
-              <button type="button" class="ghost" id="setupEditCancel">${t("setupEditCancel")}</button>
+              <button type="button" class="ghost modal-close-action" id="setupEditCancel">${t("setupEditCancel")}</button>
             </div>
           </div>
         </details>
@@ -3621,10 +3621,12 @@
       if (foot) {
         foot.hidden = false;
         foot.innerHTML = `
-          <button type="button" class="ok" id="saveSet">${t("settingsSaveGroup")}</button>
+          <div class="settings-footer-actions">
+            <button type="button" class="ok" id="saveSet">${t("settingsSaveGroup")}</button>
+            <button type="button" class="ghost" id="resetPaper">${t("resetPaper")}</button>
+            <button type="button" class="ghost modal-close-action" id="settingsDone">${t("close")}</button>
+          </div>
           <button type="button" class="ghost" id="newSeries" hidden>${t("newSeries")}</button>
-          <button type="button" class="ghost" id="resetPaper">${t("resetPaper")}</button>
-          <button type="button" class="ghost" id="settingsDone">${t("close")}</button>
           <span class="hint settings-save-status" id="groupSaveStatus" role="status" aria-live="polite"></span>
           <span class="hint warn" id="resetOut" role="status" hidden></span>
         `;
