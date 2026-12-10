@@ -26,6 +26,7 @@ const REPLAY_TYPES = new Set([
   "settlement_provisional",
   "settlement_failed",
   "paper_reset",
+  "paper_run_end",
   "mode",
   "dry_run",
   "lot_confirmed",

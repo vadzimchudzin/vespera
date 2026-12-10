@@ -75,8 +75,9 @@ assert.equal(view({ mode: "paper" }).value, null, "no paper book in the snapshot
   const end = source.indexOf("\n  function ", start + 1);
   assert.ok(start >= 0 && end > start, "paintBalance found");
   const el = { textContent: "", title: "", names: new Set() };
-  el.classList = { add: (...names) => names.forEach((n) => el.names.add(n)), remove: (...names) => names.forEach((n) => el.names.delete(n)) };
-  const context = { $: (id) => (id === "bal" ? el : null), t: (key) => `<${key}>`, money: (n) => Number(n).toFixed(2), window: { VesperaBalance: { view } } };
+  el.classList = { toggle: (name, enabled) => enabled ? el.names.add(name) : el.names.delete(name) };
+  const status = { textContent: "" };
+  const context = { $: (id) => ({ bal: el, balStatus: status })[id], t: (key) => `<${key}>`, money: (n) => Number(n).toFixed(2), window: { VesperaBalance: { view } } };
   vm.runInNewContext(source.slice(start, end), context);
   const paint = (snap) => { context.paintBalance(snap); return { text: el.textContent, title: el.title, classes: [...el.names].sort() }; };
 
@@ -91,6 +92,18 @@ assert.equal(view({ mode: "paper" }).value, null, "no paper book in the snapshot
     { text: "$85.56", title: "<dryBalanceHint> $1005.13", classes: [] });
   assert.deepEqual(paint({ mode: "paper", paper, serverStateMissing: true }), { text: "—", title: "<noBalance> (server_unreachable)", classes: ["bad", "pulse"] },
     "Zero Mode before the server has answered: no figure");
+  const noAccount = { mode: "auto", book: "live", settings: { hasPrivKey: false }, paper };
+  assert.deepEqual(paint(noAccount), { text: "$0.00", title: "<balanceAccountDisconnected>", classes: ["disconnected"] });
+  assert.equal(status.textContent, "<balanceAccountDisconnected>");
+  assert.deepEqual(paint({ ...noAccount, serverStateMissing: true }),
+    { text: "—", title: "<noBalance> (server_unreachable)", classes: ["bad", "pulse"] });
+  assert.equal(status.textContent, "");
+  assert.deepEqual(paint({ ...noAccount, settings: { hasPrivKey: false, hasApiKey: true, hasApiSecret: true, hasApiPassphrase: true } }),
+    { text: "—", title: "<checkingBalance>", classes: ["pulse"] }, "read-only credentials still get the checking state");
+  assert.deepEqual(paint({ ...noAccount, liveBalance: live({ value: "0.00" }) }),
+    { text: "$0.00", title: "", classes: [] }, "a known wallet value always wins");
+  assert.equal(status.textContent, "");
+
 }
 
 // ── first paint ──────────────────────────────────────────────────────────────

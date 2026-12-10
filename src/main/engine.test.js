@@ -382,9 +382,28 @@ async function run() {
     await next(engine, bars, 219);
     const blocked = engine.setStrategy("sma200_20");
     assert(blocked.ok === true, "same id while open is ok");
-    assert(engine.snapshot().markers.length > 0, "markers while running");
+    const chartEntries = engine.snapshot().paperChartEntries;
+    assert(chartEntries.length === 1 && chartEntries[0].side === "UP", "only confirmed Paper trade produces an entry");
+    assert(chartEntries[0].entryMs === engine.paper.openBet.placedAt, "chart entry uses actual fill time");
+    assert(chartEntries[0].status === "open" && chartEntries[0].run.running && chartEntries[0].run.pnl === "0.00", "open trade is not booked as profit or loss");
+    await next(engine, bars, 219);
+    assert(engine.snapshot().paperChartEntries.length === 1, "duplicate candle does not duplicate Paper entry");
     engine.stop();
-    assert(engine.snapshot().markers.length > 0, "idle chart keeps setup arrows");
+    const restored = new Engine({
+      userDataDir: dir,
+      settings: { mode: "paper", baseUsd: "1.00", maxSteps: 6, timeframe: "15m" },
+      live: stubLive(),
+      market: fakeMarket(bars),
+    });
+    assert(engine.snapshot().paperChartEntries[0].id === chartEntries[0].id, "idle chart retains actual entry history");
+    assert(restored.snapshot().paperChartEntries[0].id === chartEntries[0].id, "confirmed entry is restored from journal");
+    assert(restored._paperChartEntries("ETHUSDT", "15m").length === 0, "no cross-pair entry");
+    assert(restored._paperChartEntries("BTCUSDT", "1m").length === 0, "no cross-timeframe entry");
+    assert(restored.snapshot().paperChartEntries[0].run.endedAt >= chartEntries[0].run.startedAt, "known stop time survives restart");
+    await next(restored, bars, 220);
+    const entry = restored.snapshot().paperChartEntries[0];
+    assert(entry.id === chartEntries[0].id && ["win", "loss"].includes(entry.status), "settlement updates the same entry");
+    assert(entry.pnl === entry.run.pnl, "settled run net P&L includes the actual first trade and fee");
   }
 
   {

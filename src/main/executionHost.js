@@ -62,9 +62,11 @@ class ExecutionHost {
       root: path.join(userDataDir, "research"),
       setupStore: this.setupStore,
       engine: this.engine,
-      onEvent: (event) => this.onEvent(event),
+      onEvent: (event) => this.onEvent(event.type === "research_update" || event.type === "research_error"
+        ? { ...event, state: this.engine.snapshot() } : event),
       marketFactory: engineOptions.researchMarketFactory,
     });
+    this._bindChartResearch();
     this.aiAdvisor = new AIAdvisor({
       root: userDataDir,
       setupStore: this.setupStore,
@@ -93,6 +95,7 @@ class ExecutionHost {
       this.research.engine = this.engine;
       this.research.setupStore = this.setupStore;
       this.research.disposed = false;
+      this._bindChartResearch();
     }
     if (this.aiAdvisor) {
       this.aiAdvisor.setupStore = this.setupStore;
@@ -104,6 +107,10 @@ class ExecutionHost {
       this.onEvent(safe);
       try { this.telegramBot?.enqueueEvent(evt); } catch { /* Telegram delivery is isolated from execution */ }
     });
+  }
+
+  _bindChartResearch() {
+    this.engine.researchChartEntries = (symbol, timeframe) => this.research.chartEntries(symbol, timeframe);
   }
 
   _recoverSetupActivation() {
@@ -266,7 +273,11 @@ class ExecutionHost {
       case "researchStatus": return this.research.researchStatus();
       case "runBacktest": return this.research.runBacktest(args[0] || {});
       case "startPaperRuns": return this.research.startPaperRuns(args[0] || {});
-      case "stopPaperRun": return this.research.stopPaperRun(args[0] || {});
+      case "stopPaperRun": {
+        const result = await this.research.stopPaperRun(args[0] || {});
+        this.onEvent({ type: "research_update", payload: result.run, state: e.snapshot() });
+        return result;
+      }
       case "researchReport": return this.research.researchReport(args[0] || {});
       case "exportResearch": return this.research.exportResearch(args[0] || {});
       case "aiStatus": return this.aiAdvisor.status();

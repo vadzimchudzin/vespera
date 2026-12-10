@@ -1,5 +1,7 @@
 "use strict";
 
+const { paperChartEntry } = require("./paperChartEntries");
+
 const crypto = require("crypto");
 const { ResearchStore, MAX_RUNS, MAX_TRADES, MAX_DATA_BARS } = require("./researchStore");
 const { MarketData } = require("./marketData");
@@ -441,7 +443,7 @@ class ResearchRunner {
   _streamError(stream, error, run) {
     const affected = run ? [run] : [...stream.runs].map((id) => this.store.value.runs.find((row) => row.id === id)).filter(Boolean);
     for (const item of affected) {
-      if (item.running) { item.running = false; item.status = "error"; item.error = error.code || "research_stream_error"; }
+      if (item.running) { item.paperStoppedAt = this.now(); item.running = false; item.status = "error"; item.error = error.code || "research_stream_error"; }
       if (!item.paperState?.openBet) stream.runs.delete(item.id);
     }
     try { this._persist(); } catch { /* keep failed persistence fail-closed */ }
@@ -491,7 +493,7 @@ class ResearchRunner {
     } catch (error) {
       for (const original of created) {
         const run = this.store.value.runs.find((row) => row.id === original.id);
-        run.running = false; run.status = "error"; run.error = error.code || "research_start_failed";
+        run.paperStoppedAt = this.now(); run.running = false; run.status = "error"; run.error = error.code || "research_start_failed";
       }
       for (const stream of this.streams.values()) await this._releaseStreamIfIdle(stream);
       this._persist();
@@ -503,6 +505,7 @@ class ResearchRunner {
   async stopPaperRun({ id } = {}) {
     const run = this.store.value.runs.find((row) => row.id === id && row.mode === "paper");
     if (!run) throw fail("research_run_not_found");
+    if (run.running) run.paperStoppedAt = this.now();
     run.running = false;
     run.status = "stopped";
     run.paperState = this.runners.get(run.id)?.state() || run.paperState;
@@ -562,7 +565,7 @@ class ResearchRunner {
       return true;
     }
     for (const run of this.store.value.runs) {
-      if (run.mode === "paper" && run.running) { run.running = false; run.status = "stopped"; }
+      if (run.mode === "paper" && run.running) { run.paperStoppedAt = this.now(); run.running = false; run.status = "stopped"; }
     }
     for (const stream of [...this.streams.values()]) {
       for (const id of [...stream.runs]) {
@@ -577,6 +580,23 @@ class ResearchRunner {
 
   idle() {
     return !this.store.value.runs.some((run) => run.mode === "paper" && (run.running || run.paperState?.openBet));
+  }
+
+  chartEntries(symbol, timeframe) {
+    const entries = [];
+    for (const run of this.store.value.runs) {
+      if (run.mode !== "paper" || run.setup.settings.symbol !== symbol || run.setup.settings.timeframe !== timeframe) continue;
+      const startedAt = Date.parse(run.createdAt);
+      const endedAt = run.running ? null : run.paperStoppedAt ?? null;
+      const open = run.paperState?.openBet;
+      const runInfo = { startedAt, endedAt, running: run.running, pnl: (run.stats || makeStats(run)).pnl };
+      const options = { symbol, timeframe, runId: run.id, setup: run.setup, runInfo };
+      for (const order of run.trades.slice(-200).concat(run.paperState?.openBet || [])) {
+        const marker = paperChartEntry(order, { ...options, result: order === open ? { status: "open" } : order });
+        if (marker) entries.push(marker);
+      }
+    }
+    return entries;
   }
 
   snapshotRun(run) {

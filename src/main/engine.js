@@ -1,5 +1,7 @@
 "use strict";
 
+const { paperChartEntry } = require("./paperChartEntries");
+
 const { getStrategy, listStrategies, DEFAULT_STRATEGY_ID } = require("./strategies/catalog");
 const { Risk } = require("./risk");
 const { MarketData } = require("./marketData");
@@ -468,6 +470,8 @@ class Engine {
           roundCloseTs: e.roundCloseTs,
           placedAt: e.placedAt || Date.now(),
           setup: e.setup || null,
+          paperMarket: e.paperMarket,
+          paperChartRun: e.paperChartRun,
           status: "open",
         };
         break;
@@ -879,6 +883,7 @@ class Engine {
     } else {
       this.status = this.openBet() ? "waiting_settlement" : "watching";
     }
+    if (this.mode !== "auto") this._activePaperChartRun = { id: crypto.randomUUID(), startedAt: Date.now() };
     this.journal.write({ type: "start", mode: this.mode, dryRun: this.mode === "auto" ? this.isDryRun() : undefined });
     this.emit("status", this.status);
     this._startHealth();
@@ -954,6 +959,7 @@ class Engine {
   pause(reason) {
     if (!this.running) return;
     this._executionGeneration += 1;
+    this._endPaperChartRun();
     this.running = false;
     if (!reason.startsWith("venue_down:")) this._stopHealth();
     this.pauseReason = reason;
@@ -979,6 +985,7 @@ class Engine {
 
   _hitDailyLimit() {
     this._executionGeneration += 1;
+    this._endPaperChartRun();
     this.running = false;
     this._stopHealth();
     this.status = "daily_limit";
@@ -993,6 +1000,7 @@ class Engine {
     this._resumeAfterFinal = false;
     this._stopHealth();
     if (!this.journal.pendingOrder() && !this.finalPending) this.pauseReason = null;
+    this._endPaperChartRun();
     this.running = false;
     this.status = this.openBet() ? "waiting_settlement" : "stopped";
     this.journal.write({ type: "stop" });
@@ -1015,6 +1023,7 @@ class Engine {
       this.emit("log", { level: "warn", message: "mode_blocked_open_bet" });
       return this.snapshot();
     }
+    this._endPaperChartRun();
     this.mode = mode;
     // Auto never shows the figure of the book it came from: from here on the wallet is "checking" until it has been read.
     this._forgetLiveBalance();
@@ -1085,6 +1094,7 @@ class Engine {
     const start = startingBalance ?? this.paper.startingBalance;
     this._writeReplayCheckpoint({ type: "paper_reset", balance: Decimal(start).toFixed(2) });
     this.paper.reset(start);
+    this._activePaperChartRun = this.running ? { id: crypto.randomUUID(), startedAt: Date.now() } : null;
     this.settings.paperBalance = this.paper.startingBalance.toFixed(2);
     this.risk.reset();
     this.emit("balance", { ok: true, value: this.paper.balance.toFixed(2), source: "paper" });
@@ -1658,6 +1668,7 @@ class Engine {
 
   dispose() {
     if (this._disposed) return;
+    this._endPaperChartRun();
     this._disposed = true;
     this._executionGeneration += 1;
     this._liveBalanceGeneration += 1;
@@ -1783,11 +1794,25 @@ class Engine {
     }
   }
 
+  _endPaperChartRun() {
+    const run = this._activePaperChartRun;
+    this._activePaperChartRun = null;
+    if (!run?.balanceBefore) return; // No confirmed entries for this run.
+    try {
+      this.journal.write({ type: "paper_run_end", runId: run.id, endedAt: Date.now() });
+    } catch { /* A missing chart timestamp must not prevent Stop or settlement. */ }
+  }
+
   _writeSimulatedSettlement(settled) {
-    this._writeReplayCheckpoint({ type: "settled", ...settled });
+    const start = settled.paperChartRun?.balanceBefore;
+    const paperRunPnl = start == null ? undefined : Decimal(settled.balanceAfter).sub(Decimal(start)).toFixed(2);
+    this._writeReplayCheckpoint(paperRunPnl === undefined
+      ? { type: "settled", ...settled }
+      : { type: "settled", ...settled, paperRunPnl });
   }
 
   _pauseForSettlementWrite(err) {
+    this._endPaperChartRun();
     this.running = false;
     this._executionGeneration += 1;
     this._stopHealth();
@@ -1816,7 +1841,6 @@ class Engine {
     if (!settled) return null;
     if (settled.status === "win") this.risk.onWin();
     else this.risk.onLoss(-Number(settled.pnl));
-    this._markResult(settled);
     this.status = this.risk.halted ? "halt" : this.running ? "watching" : "stopped";
     this.emit("settled", settled);
     this.notify(
@@ -1825,6 +1849,7 @@ class Engine {
       `${settled.side} · $${settled.pnl} · bal $${settled.balanceAfter}`
     );
     if (this.risk.halted) {
+      this._endPaperChartRun();
       this.running = false;
       this.journal.write({ type: "halt" });
       this.emit("halt", this.risk.snapshot());
@@ -1921,6 +1946,7 @@ class Engine {
 
   _pauseUnknownOrder() {
     this._executionGeneration += 1;
+    this._endPaperChartRun();
     this.running = false;
     this._stopHealth();
     this.pauseReason = "order_outcome_unknown: check the order on Polymarket before resuming";
@@ -2388,7 +2414,10 @@ class Engine {
       }
     }
 
-    // Paper path
+    // Paper path. The first fill starts the ledger baseline, so a restored
+    // position settling before this run's first fill is never counted in it.
+    const paperRun = this._activePaperChartRun;
+    const balanceBefore = this.paper.balance.toFixed(2);
     try {
       this.status = "order_sent";
       const order = await this.paper.marketBuy({
@@ -2402,7 +2431,13 @@ class Engine {
         quoteSource: quote ? "polymarket" : "assumed_0.50",
       });
       this.paper.openBet.setup = setup;
-      const attributedOrder = { ...order, setup };
+      this.paper.openBet.paperMarket = { symbol: this.settings.symbol || "BTCUSDT", timeframe: this.settings.timeframe || "15m" };
+      if (paperRun) {
+        paperRun.balanceBefore ??= balanceBefore;
+        this.paper.openBet.paperChartRun = { ...paperRun, pnlBeforeFill: Decimal(balanceBefore).sub(Decimal(paperRun.balanceBefore)).toFixed(2) };
+      }
+      const attributedOrder = { ...order, setup, paperMarket: this.paper.openBet.paperMarket,
+        paperChartRun: this.paper.openBet.paperChartRun };
       if (quote && Number(quote.minOrderSize) > 0 && Number(order.shares) < Number(quote.minOrderSize)) {
         // Paper still books it, but the same lot would be refused live.
         const minUsd = (Number(quote.minOrderSize) * Number(order.entryPrice)).toFixed(2);
@@ -2412,7 +2447,6 @@ class Engine {
           message: `paper_below_live_min: ${order.shares} shares < ${quote.minOrderSize}; live needs at least $${minUsd}`,
         });
       }
-      this.markers.push(marker);
       this.journal.write({ type: "order_sent", ...attributedOrder });
       this.status = "waiting_settlement";
       this.emit("order", attributedOrder);
@@ -2666,6 +2700,45 @@ class Engine {
     return { ok: true, size: minStakeUsd.toFixed(2), raised: true, minStakeUsd, minOrderSize };
   }
 
+  _paperChartEntries(symbol, timeframe) {
+    const entries = new Map();
+    const orders = new Map();
+    const settled = new Map();
+    const ended = new Map();
+    const pnl = new Map();
+    for (const row of this.journal.restoreEntries) {
+      if (row.type === "paper_reset") { orders.clear(); settled.clear(); ended.clear(); pnl.clear(); }
+      if (row.type === "paper_run_end") ended.set(row.runId, row.endedAt);
+      if (row.mode === "auto" || !row.clientOrderId) continue;
+      if (row.type === "settled" && ["win", "loss"].includes(row.status)) {
+        settled.set(row.clientOrderId, row);
+        if (row.paperChartRun?.id && row.paperRunPnl != null) pnl.set(row.paperChartRun.id, row.paperRunPnl);
+        if (row.paperMarket && !orders.has(row.clientOrderId)) orders.set(row.clientOrderId, row);
+      }
+      if (row.type === "order_sent" && row.accepted === true) {
+        orders.set(row.clientOrderId, row);
+        if (row.paperChartRun?.id && row.paperChartRun.pnlBeforeFill != null) pnl.set(row.paperChartRun.id, row.paperChartRun.pnlBeforeFill);
+      }
+    }
+    for (const order of orders.values()) {
+      const market = order.paperMarket || order.setup?.settings;
+      if (market?.symbol !== symbol || market.timeframe !== timeframe) continue;
+      const result = settled.get(order.clientOrderId) ||
+        (this.paper.openBet?.clientOrderId === order.clientOrderId ? { status: "open" } : null);
+      const run = order.paperChartRun;
+      const runInfo = run ? {
+        startedAt: run.startedAt,
+        endedAt: ended.get(run.id) ?? null,
+        running: this.running && this._activePaperChartRun?.id === run.id,
+        pnl: pnl.get(run.id) ?? null,
+      } : null;
+      const marker = paperChartEntry(order, { symbol, timeframe, setup: order.setup, result, runInfo });
+      if (marker) entries.set(marker.id, marker);
+    }
+    for (const marker of this.researchChartEntries?.(symbol, timeframe) || []) entries.set(marker.id, marker);
+    return [...entries.values()].sort((a, b) => a.entryMs - b.entryMs || a.id.localeCompare(b.id)).slice(-200);
+  }
+
   snapshot() {
     const forming = this.market.forming
       ? {
@@ -2757,6 +2830,7 @@ class Engine {
       ping: this.pingResult,
       lastEval: this.lastEval,
       markers: this.markers.slice(-200),
+      paperChartEntries: this._paperChartEntries(this.settings.symbol || "BTCUSDT", this.settings.timeframe || "15m"),
       todayPnl: this.todayPnl().toFixed(2),
       feed: this._feedStatus(),
       barsReady: this.market.bars.length,

@@ -1,0 +1,26 @@
+/* Paper entry callout is positioned by its chart hover point. */
+.paper-chart-note,
+.paper-chart-leader {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+.paper-chart-note {
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(290px, calc(100% - 16px));
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, #4b9eff 42%, transparent);
+  border-radius: 12px;
+  background: var(--select-bg, #1c1c1e);
+  color: var(--text);
+  box-shadow: 0 7px 20px #0003;
+  font-size: 11px;
+}
+.paper-chart-note strong { font-size: 12px; }
+.paper-chart-setup { margin: 3px 0 7px; overflow-wrap: anywhere; }
+.paper-chart-note dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0; }
+.paper-chart-note dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.paper-chart-leader { height: 1px; background: #4b9eff; transform-origin: left center; }

@@ -19,11 +19,108 @@
   let pendingMarkers = [];
   let lastTheme = "";
   let lastCandlePoint = null;
-  let lastIntervalSec = 60;
   let fastPeriod = 20;
   let slowPeriod = 200;
   let maType = "SMA";
   let sourceKey = "";
+  let plottedTimes = new Set();
+  let paperEntries = [];
+  let standardMarkers = [];
+
+  const paperPreference = "vespera.chart.paperTrades";
+  let showPaperTrades = localStorage.getItem(paperPreference) !== "off";
+  let paperNote;
+  let paperLeader;
+  let hoveredPaper;
+  let paperNoteTick = 0;
+  let paperRange;
+
+  function setPaperTradesVisible(visible) {
+    localStorage.setItem(paperPreference, visible ? "on" : "off");
+    showPaperTrades = visible;
+    renderMarkers();
+    if (!visible) hidePaperNote();
+  }
+
+  function hidePaperNote() {
+    hoveredPaper = null;
+    clearInterval(paperNoteTick);
+    paperNoteTick = 0;
+    if (paperNote) paperNote.hidden = paperLeader.hidden = true;
+  }
+
+  function paintPaperNote() {
+    if (!hoveredPaper || !showPaperTrades || !paperNote) return;
+    const { id, point } = hoveredPaper;
+    const entry = paperEntries.find((row) => row.id === id && plottedTimes.has(row.time));
+    if (!entry) return hidePaperNote();
+    const locale = document.documentElement.lang || "en";
+    const ru = locale === "ru";
+    const missing = ru ? "Нет данных" : "Unavailable";
+    const usd = new Intl.NumberFormat(locale, { style: "currency", currency: "USD" });
+    const money = (value) => value != null && Number.isFinite(Number(value)) ? usd.format(Number(value)) : missing;
+    const title = entry.setup ? `${entry.setup} · ${entry.version ? `v${entry.version}` : ru ? "без версии" : "unversioned"}${entry.version && entry.modified ? " *" : ""}` : missing;
+    const run = entry.run;
+    const end = run?.running ? Date.now() : run?.endedAt;
+    const seconds = Number.isFinite(end) && Number.isFinite(run?.startedAt) && end >= run.startedAt
+      ? Math.floor((end - run.startedAt) / 1000) : null;
+    const elapsed = seconds == null ? missing : [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+      .map((n) => String(n).padStart(2, "0")).join(":");
+    const result = entry.status === "open" ? (ru ? "Открыта" : "Open") : entry.status === "win" || entry.status === "loss"
+      ? `${entry.status === "win" ? (ru ? "Прибыль" : "Win") : (ru ? "Убыток" : "Loss")} · ${money(entry.pnl)}` : missing;
+    const entered = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "medium", hourCycle: "h23" }).format(entry.entryMs);
+    const labels = [
+      [entry.runId ? (ru ? "Вход (симуляция)" : "Simulated entry") : (ru ? "Вход" : "Entry"), entered],
+      [ru ? "Ставка" : "Stake", money(entry.size)],
+      [ru ? "Результат" : "Result", result],
+      [ru ? "Чистый P&L запуска" : "Run net P&L", money(run?.pnl)],
+      [ru ? "Время запуска (по часам)" : "Run wall-clock time", elapsed],
+    ];
+    const heading = document.createElement("strong");
+    heading.textContent = `${entry.runId ? "Paper Lab" : "Paper MAIN"} · ${entry.side}`;
+    const setup = document.createElement("div");
+    setup.className = "paper-chart-setup";
+    setup.textContent = title;
+    const details = document.createElement("dl");
+    for (const [label, value] of labels) {
+      const dt = document.createElement("dt"); dt.textContent = label;
+      const dd = document.createElement("dd"); dd.textContent = value;
+      details.append(dt, dd);
+    }
+    paperNote.replaceChildren(heading, setup, details);
+    paperNote.hidden = paperLeader.hidden = false;
+    const { clientWidth: width, clientHeight: height } = paperNote.parentElement;
+    const w = paperNote.offsetWidth;
+    const h = paperNote.offsetHeight;
+    const inset = 8;
+    const captionBand = 40;
+    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+    const right = point.x + 22 + w <= width - inset;
+    let left = clamp(right ? point.x + 22 : point.x - w - 22, inset, width - w - inset);
+    const above = point.y - captionBand - h;
+    const below = point.y + captionBand;
+    // Captions are centered on the arrow, so a horizontally offset note can
+    // still cover their first letters. Prefer below a DOWN label and above
+    // an UP label, then switch sides if the preferred side has no room.
+    const fitsAbove = above >= inset;
+    const fitsBelow = below + h <= height - inset;
+    const useAbove = fitsAbove && (!fitsBelow || entry.side === "UP") ||
+      !fitsAbove && !fitsBelow && point.y > height / 2;
+    let top = clamp(useAbove ? above : below, inset, height - h - inset);
+    if (!fitsAbove && !fitsBelow) {
+      // A short pane can still leave the entire centered caption clear by
+      // widening the horizontal gap rather than clipping the note.
+      const captionHalfWidth = 76;
+      if (point.x + captionHalfWidth + w <= width - inset) left = point.x + captionHalfWidth;
+      else if (point.x - captionHalfWidth - w >= inset) left = point.x - captionHalfWidth - w;
+      top = clamp(point.y - h / 2, inset, height - h - inset);
+    }
+    paperNote.style.transform = `translate(${left}px, ${top}px)`;
+    const dx = clamp(point.x, left, left + w) - point.x;
+    const dy = clamp(point.y, top, top + h) - point.y;
+    paperLeader.style.width = `${Math.hypot(dx, dy)}px`;
+    paperLeader.style.transform = `translate(${point.x}px, ${point.y}px) rotate(${Math.atan2(dy, dx)}rad)`;
+  }
 
   /** EMA series seeded with the SMA of the first `period` closes. */
   function emaSeries(closes, period) {
@@ -61,12 +158,13 @@
       markDown: v("--mark-down", "#ff8b8b"),
       markWin: v("--mark-win", "#7cff9a"),
       markLoss: v("--mark-loss", "#ff5a6a"),
+      markPaper: document.documentElement.dataset.theme === "glass-light" ? "#0057c2" : "#4b9eff",
       labelBg: v("--select-bg", "#1c1c1e"),
     };
   }
 
   function markerColor(kind, c) {
-    return { win: c.markWin, loss: c.markLoss, up: c.markUp, down: c.markDown }[kind] || c.markUp;
+    return { win: c.markWin, loss: c.markLoss, up: c.markUp, down: c.markDown, paper: c.markPaper }[kind] || c.markUp;
   }
 
   function liveBtn() {
@@ -103,13 +201,11 @@
     }
     const last = lastCandlePoint;
     const lastT = last ? Number(last.time) : NaN;
-    const barSec = lastIntervalSec > 0 ? lastIntervalSec : 60;
     if (Number.isFinite(lastT)) {
       try {
-        chart.timeScale().setVisibleRange({
-          from: lastT - barSec * 48,
-          to: lastT + barSec * 6,
-        });
+        // A timestamp beyond the last candle is clamped by the library. Keep
+        // actual space for the latest marker label using logical bars instead.
+        chart.timeScale().setVisibleLogicalRange({ from: lastBarIndex - 48, to: lastBarIndex + 6 });
       } catch {
         try {
           chart.timeScale().scrollToRealTime();
@@ -161,6 +257,15 @@
   function ensure() {
     const el = document.getElementById("chart");
     if (!el || chart) return;
+    paperNote = document.createElement("aside");
+    paperNote.className = "paper-chart-note";
+    paperNote.setAttribute("role", "tooltip");
+    paperLeader = document.createElement("div");
+    paperLeader.className = "paper-chart-leader";
+    paperLeader.setAttribute("aria-hidden", "true");
+    el.append(paperLeader, paperNote);
+    hidePaperNote();
+    el.addEventListener("pointerleave", hidePaperNote);
     const c = themeColors();
     chart = LC.createChart(el, {
       layout: {
@@ -211,7 +316,16 @@
       lastValueVisible: true,
       title: `SMA${slowPeriod}`,
     });
+    chart.subscribeCrosshairMove(({ hoveredObjectId, point }) => {
+      if (!point || !showPaperTrades || !paperEntries.some((row) => row.id === hoveredObjectId)) return hidePaperNote();
+      hoveredPaper = { id: hoveredObjectId, point };
+      if (!paperNoteTick) paperNoteTick = setInterval(paintPaperNote, 1000);
+      paintPaperNote();
+    });
     chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      const shifted = !paperRange || !range || Math.abs(paperRange.from - range.from) > 0.001 || Math.abs(paperRange.to - range.to) > 0.001;
+      paperRange = range;
+      if (shifted) hidePaperNote();
       if (!range || Date.now() < ignoreRangeUntil) return;
       if (lastBarIndex <= 0) return;
       const atLive = range.to >= lastBarIndex - 2;
@@ -324,6 +438,11 @@
     } catch {
       return;
     }
+    if (!plottedTimes.has(c.time)) {
+      plottedTimes.add(c.time);
+      lastBarIndex += 1;
+      if (paperEntries.some((entry) => entry.time === c.time)) renderMarkers();
+    }
     if (followLive && chart) {
       ignoreRangeUntil = Date.now() + 80;
       try {
@@ -369,10 +488,11 @@
     const nextSource = `${snap.execution?.mode || "local"}:${snap.settings?.symbol || ""}:${snap.settings?.timeframe || ""}`;
     if (sourceKey !== nextSource) {
       sourceKey = nextSource;
-      seeded = false;
-      pendingForming = null;
-      if (raf) cancelAnimationFrame(raf);
-      raf = 0;
+      reset();
+      candleSeries.setData([]);
+      ma20Series.setData([]);
+      ma200Series.setData([]);
+      applyMarkers([]);
     }
     const nextFast = Number(snap.settings && snap.settings.fastPeriod) || 20;
     const nextSlow = Number(snap.settings && snap.settings.slowPeriod) || 200;
@@ -392,19 +512,24 @@
     const latestClosed = closed[closed.length - 1];
     const forming = candidate && (!latestClosed || candidate.time > latestClosed.time) ? candidate : null;
     const candles = forming ? closed.concat(forming) : closed.slice();
-    if (!candles.length) return;
-    lastCandlePoint = candles[candles.length - 1];
-    if (closed.length >= 2) {
-      const dt = Number(closed[closed.length - 1].time) - Number(closed[closed.length - 2].time);
-      if (Number.isFinite(dt) && dt > 0) lastIntervalSec = dt;
+    if (!candles.length) {
+      if (seeded) {
+        reset();
+        candleSeries.setData([]);
+        ma20Series.setData([]);
+        ma200Series.setData([]);
+        applyMarkers([]);
+      }
+      return;
     }
-
+    lastCandlePoint = candles[candles.length - 1];
     const hash = closedHash(closed);
     const closedCount = closed.length;
     const prevCount = lastClosedHash ? Number(lastClosedHash.split(":")[0]) : 0;
     const needReseed = !seeded || closedCount + 2 < prevCount;
     if (needReseed) {
       candleSeries.setData(candles);
+      plottedTimes = new Set(candles.map((c) => c.time));
       paintAverages(closed);
       lastClosedHash = hash;
       lastBarIndex = candles.length - 1;
@@ -415,6 +540,7 @@
     } else if (hash !== lastClosedHash) {
       // REST may correct a closed candle older than the already-painted live bar.
       candleSeries.setData(candles);
+      plottedTimes = new Set(candles.map((c) => c.time));
       paintAverages(closed);
       lastClosedHash = hash;
       lastBarIndex = candles.length - 1;
@@ -425,8 +551,15 @@
       if (!raf) raf = requestAnimationFrame(paintPending);
     }
 
+    paperEntries = snap.serverStateMissing ? [] : snap.paperChartEntries || [];
+    standardMarkers = snap.markers || [];
+    renderMarkers();
+  }
+
+  function renderMarkers() {
     const mc = themeColors();
-    const markers = (snap.markers || []).map((m) => {
+    const confirmed = showPaperTrades ? paperEntries.filter((entry) => plottedTimes.has(entry.time)) : [];
+    const markers = standardMarkers.map((m) => {
       const win = m.result === "win";
       const loss = m.result === "loss";
       const up = m.side === "UP";
@@ -443,10 +576,31 @@
         text: `${m.side}${sizeLabel}${res}`,
       };
     });
+    for (const entry of confirmed) {
+      const up = entry.side === "UP";
+      const book = entry.runId ? "Paper Lab" : "Paper MAIN";
+      markers.push({
+        id: entry.id,
+        time: entry.time,
+        position: up ? "belowBar" : "aboveBar",
+        shape: up ? "arrowUp" : "arrowDown",
+        color: mc.markPaper,
+        _kind: "paper",
+        text: `${book} · ${entry.side}`,
+      });
+    }
+    markers.sort((a, b) => a.time - b.time);
     if (JSON.stringify(markers) !== lastMarkerKey) applyMarkers(markers);
+    paintPaperNote();
   }
 
   function reset() {
+    hidePaperNote();
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+    plottedTimes = new Set();
+    paperEntries = [];
+    standardMarkers = [];
     lastClosedHash = "";
     lastMarkerKey = "";
     lastBarIndex = 0;
@@ -459,5 +613,5 @@
     setLiveBtn(false);
   }
 
-  window.VesperaChart = { render, ensure, updateForming, applyTheme, goToLive, reset, setRefreshMs, centerLive };
+  window.VesperaChart = { render, ensure, updateForming, applyTheme, goToLive, reset, setRefreshMs, centerLive, setPaperTradesVisible, paperTradesVisible: () => showPaperTrades };
 })();
