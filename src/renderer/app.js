@@ -2487,7 +2487,7 @@
           <h3>${t("researchBacktestTitle")}</h3>
           <p class="hint">${t("researchBacktestHint")}</p>
           <div class="field"><label for="researchBacktestSetup">${t("researchBacktestSetup")}</label><select id="researchBacktestSetup"></select></div>
-          <div class="research-grid">
+          <div class="research-grid research-history-grid">
             <div class="field"><label for="researchSampleSize">${t("researchSampleSize")}</label><input id="researchSampleSize" type="number" min="1" max="5000" step="1" value="5000" /></div>
             <div class="field"><label for="researchFrom">${t("researchFrom")}</label><input id="researchFrom" type="date" /></div>
             <div class="field"><label for="researchTo">${t("researchTo")}</label><input id="researchTo" type="date" /></div>

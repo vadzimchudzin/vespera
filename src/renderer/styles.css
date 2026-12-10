@@ -2072,10 +2072,24 @@ details.adv[open] > summary {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
-.research-grid .field {
+.research-history-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+/* Each visual row shares its caption and control tracks, even when captions wrap. */
+.research-grid > .field,
+.settings-setup-editor-grid > .field {
+  display: grid;
+  grid-row: span 2;
+  grid-template-rows: subgrid;
+  row-gap: 6px;
   min-width: 0;
 }
-.research-grid input {
+.research-grid > .field > label,
+.settings-setup-editor-grid .field-label {
+  overflow-wrap: anywhere;
+}
+.research-grid input,
+.settings-setup-editor-grid :is(input, select) {
   min-width: 0;
 }
 .research-section-heading,
@@ -2293,7 +2307,8 @@ details.adv[open] > summary {
   #panel.research-panel #panelBody {
     max-height: calc(100vh - 88px);
   }
-  .research-grid {
+  .research-grid,
+  .research-history-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   #panel.ai-panel {
