@@ -1,5 +1,6 @@
 "use strict";
 
+const { remoteAiCommandTimeoutMs } = require("../shared/aiLimits");
 const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
@@ -33,6 +34,14 @@ const DEFINITE_REFUSALS = new Set([
   "ai_budget_exceeded", "ai_pricing_unknown", "ai_busy", "ai_confirmation_required", "ai_candidate_required",
   "ai_recommendation_not_found", "ai_recommendation_exists", "ai_setup_ref_invalid", "setup_not_found",
   "ai_local_url_denied", "ai_local_hardware_insufficient",
+]);
+// These AI-only outcomes are known even after provider I/O. A charge may still
+// have occurred; report the safe reason without retrying or exposing provider text.
+const AI_PROVIDER_FAILURES = new Set([
+  "ai_provider_auth_failed", "ai_provider_unavailable", "ai_provider_rejected",
+  "ai_provider_invalid_json", "ai_timeout", "ai_rate_limited", "ai_models_invalid",
+  "ai_context_too_small", "ai_prompt_too_large", "ai_response_invalid",
+  "ai_response_invalid_json", "ai_response_invalid_patch", "ai_response_secret_echo", "ai_response_too_large",
 ]);
 // Research and setup methods only touch virtual books and the setup library, never the venue.
 const VIRTUAL_METHODS = new Set([
@@ -541,6 +550,8 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
         if (!Array.isArray(body.args || [])) throw new ServiceError("invalid_arguments");
         beginRequest(id, `command:${body.method}`, device);
         const args = stripProxy(body.method, body.args || []);
+        const aiTimeout = remoteAiCommandTimeoutMs(body.method);
+        if (aiTimeout !== null) res.setTimeout(aiTimeout);
         try {
           const result = await activeHost.call(body.method, args);
           if (["telegramConfigure", "telegramDisconnect"].includes(body.method)) {
@@ -575,7 +586,7 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
           }
           return cleaned;
         } catch (error) {
-          if (isDefiniteRefusal(body.method, error)) {
+          if (isDefiniteRefusal(body.method, error) || (aiTimeout !== null && AI_PROVIDER_FAILURES.has(error?.code))) {
             finishRequest(id);
             throw new ServiceError(error.code, 409);
           }

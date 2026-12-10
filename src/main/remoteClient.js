@@ -1,5 +1,6 @@
 "use strict";
 
+const { remoteAiCommandTimeoutMs } = require("../shared/aiLimits");
 const http = require("http");
 const https = require("https");
 const { fault } = require("./executionHost");
@@ -52,7 +53,8 @@ class RemoteClient {
         });
       });
       const timeout = route === "/v1/status" || route === "/v1/heartbeat" ? Math.min(this.timeoutMs, 5000) : this.timeoutMs;
-      const timer = setTimeout(() => req.destroy(fault("remote_unavailable")), timeout);
+      const aiTimeout = route === "/v1/command" ? remoteAiCommandTimeoutMs(body?.method) : null;
+      const timer = setTimeout(() => req.destroy(fault("remote_unavailable")), aiTimeout === null ? timeout : Math.max(timeout, aiTimeout));
       req.on("close", () => clearTimeout(timer));
       req.on("error", () => reject(fault("remote_unavailable")));
       if (payload) req.write(payload);

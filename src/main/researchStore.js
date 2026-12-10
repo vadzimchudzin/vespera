@@ -4,11 +4,11 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { validateSetupSettings, fingerprint, upgradeVersion } = require("./setupStore");
-const { INTERVAL_MS } = require("./markets");
+const { INTERVAL_MS, RESEARCH_HISTORY_BARS } = require("./markets");
 
 const MAX_RUNS = 30;
 const MAX_TRADES = 20_000;
-const MAX_DATA_BARS = 5_000;
+const MAX_DATA_BARS = RESEARCH_HISTORY_BARS;
 const MAX_STATE_BYTES = 64 * 1024 * 1024;
 
 function fail(code) {

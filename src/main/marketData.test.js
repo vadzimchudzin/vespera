@@ -37,6 +37,19 @@ class FakeWebSocket extends EventEmitter {
 
 async function run() {
   {
+    let requestedEnd;
+    const md = market(async (url) => {
+      requestedEnd = new URL(url).searchParams.get("endTime");
+      return [row(0, 1), row(interval, 2), row(interval * 2, 3)];
+    });
+    md.bars = [{ openTs: interval * 9, close: 9 }];
+    const dated = await md.loadHistory(3, { emitHistory: false, beforeTs: interval * 2 });
+    assert.strictEqual(requestedEnd, String(interval * 2 - 1));
+    assert.deepStrictEqual(dated.map((bar) => bar.close), [1, 2]);
+    assert.strictEqual(md.bars[0].close, 9, "historical range read must not rewrite the active chart");
+  }
+
+  {
     const md = market(async () => { throw new Error("offline"); });
     md.bars = [{ openTs: 0, close: 12 }];
     md.forming = { openTs: interval, close: 13 };
@@ -52,6 +65,24 @@ async function run() {
     assert.ok(md._wsSignalledBars.has(0));
     md.stop();
   }
+  // A 5,000-candle research request can exceed the chart's separate history cap.
+  {
+    const requests = [];
+    const md = market(async (url) => {
+      const params = new URL(url).searchParams;
+      const count = Number(params.get("limit"));
+      const lastOpen = Math.floor(Number(params.get("endTime")) / interval) * interval;
+      requests.push(count);
+      return Array.from({ length: count }, (_, i) => row(lastOpen - (count - 1 - i) * interval, 1));
+    });
+    const dated = await md.loadHistory(5000, { emitHistory: false, beforeTs: 7000 * interval });
+    assert.deepStrictEqual(requests, [1000, 1000, 1000, 1000, 1000]);
+    assert.strictEqual(dated.length, 5000);
+    assert.strictEqual(dated[0].openTs, 2000 * interval);
+    assert.strictEqual(dated.at(-1).closeTs, 7000 * interval - 1);
+    assert.deepStrictEqual(md.bars, []);
+  }
+
   // A REST response that finishes after stop cannot repopulate cleared state.
   {
     const pending = deferred();

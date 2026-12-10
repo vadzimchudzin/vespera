@@ -1,5 +1,6 @@
 "use strict";
 
+const { MAX_PROVIDER_TIMEOUT_MS } = require("../shared/aiLimits");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -60,6 +61,12 @@ function parsePrice(value) {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+function normalizeLocalDigest(value) {
+  if (typeof value !== "string") return null;
+  const match = /^(?:sha256:)?([a-f0-9]{64})$/i.exec(value);
+  return match ? `sha256:${match[1].toLowerCase()}` : null;
+}
+
 function safeLocalUrl(value) {
   let url;
   try { url = new URL(value); } catch { throw fail("ai_local_url_denied"); }
@@ -97,7 +104,7 @@ function validateConfig(input, current) {
     config.maxTokens = input.maxTokens;
   }
   if (input.timeoutMs != null) {
-    if (!Number.isInteger(input.timeoutMs) || input.timeoutMs < 1000 || input.timeoutMs > 120000) throw fail("ai_config_invalid");
+    if (!Number.isInteger(input.timeoutMs) || input.timeoutMs < 1000 || input.timeoutMs > MAX_PROVIDER_TIMEOUT_MS) throw fail("ai_config_invalid");
     config.timeoutMs = input.timeoutMs;
   }
   if (input.localUrl != null) {
@@ -249,7 +256,7 @@ class AIAdvisor {
 
   async _request(url, payload, options = {}) {
     const controller = new AbortController();
-    const timeoutMs = Math.min(120000, Math.max(1000, Number(options.timeoutMs) || this.state.config.timeoutMs));
+    const timeoutMs = Math.min(MAX_PROVIDER_TIMEOUT_MS, Math.max(1000, Number(options.timeoutMs) || this.state.config.timeoutMs));
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
@@ -258,14 +265,19 @@ class AIAdvisor {
         redirect: "error", timeoutMs, maxBytes: options.maxBytes || MAX_RESPONSE_BYTES,
       });
       if (!response || typeof response.status !== "number") throw fail("ai_provider_unavailable");
+      if (response.status < 200 || response.status >= 300) {
+        controller.abort();
+        if (response.status === 429) throw fail("ai_rate_limited");
+        if (response.status === 401 || response.status === 403) throw fail("ai_provider_auth_failed");
+        throw fail("ai_provider_rejected");
+      }
       const text = await boundedText(response, options.maxBytes || MAX_RESPONSE_BYTES);
       let body;
       try { body = JSON.parse(text); } catch { throw fail("ai_provider_invalid_json"); }
-      if (response.status < 200 || response.status >= 300) throw fail(response.status === 429 ? "ai_rate_limited" : "ai_provider_rejected");
       return body;
     } catch (error) {
-      if (error.code?.startsWith("ai_")) throw error;
-      if (controller.signal.aborted || error.name === "AbortError") throw fail("ai_timeout");
+      if (typeof error?.code === "string" && error.code.startsWith("ai_")) throw error;
+      if (controller.signal.aborted || error?.name === "AbortError") throw fail("ai_timeout");
       throw fail("ai_provider_unavailable");
     } finally { clearTimeout(timer); }
   }
@@ -282,9 +294,9 @@ class AIAdvisor {
     if (config.provider === "local") {
       const tags = await this._localRequest("/api/tags", null, "GET", config);
       if (!Array.isArray(tags.models) || tags.models.length > 1000) throw fail("ai_models_invalid");
-      return { ok: true, models: tags.models.slice(0, 500).map((model) => ({
+      return { ok: true, models: tags.models.filter(isRecord).slice(0, 500).map((model) => ({
         name: typeof model.name === "string" ? model.name.slice(0, 128) : "",
-        digest: typeof model.digest === "string" && /^sha256:[a-f0-9]{64}$/i.test(model.digest) ? model.digest : null,
+        digest: normalizeLocalDigest(model.digest),
       })).filter((model) => model.name) };
     }
     const body = await this._request("https://openrouter.ai/api/v1/models", null, {
@@ -331,10 +343,13 @@ class AIAdvisor {
   _reserve(amountUsd) {
     this._today();
     const ceiling = Math.ceil(amountUsd * 1e6) / 1e6;
+    // Compare at the same six-decimal precision as the persisted budget ledger.
+    // For example, $0.10 spent + $0.20 reserved must fit a $0.30 cap.
+    const nextSpent = Number((this.state.spentTodayUsd + ceiling).toFixed(6));
     if (ceiling < 0 || ceiling > this.state.config.maxRequestUsd ||
-        this.state.spentTodayUsd + ceiling > this.state.config.dailyBudgetUsd) throw fail("ai_budget_exceeded");
+        nextSpent > this.state.config.dailyBudgetUsd) throw fail("ai_budget_exceeded");
     const reservation = { id: crypto.randomUUID(), day: this.state.budgetDay, amountUsd: ceiling, at: this.now() };
-    this.state.spentTodayUsd = Number((this.state.spentTodayUsd + ceiling).toFixed(6));
+    this.state.spentTodayUsd = nextSpent;
     this.state.reservations.push(reservation);
     this.state.reservations = this.state.reservations.slice(-1000);
     this.state.lastRequestAt = this.now();
@@ -370,7 +385,9 @@ class AIAdvisor {
     return this._localRequest("/api/show", { model: name }, "POST", config).then((shown) => {
       const license = typeof shown.license === "string" ? shown.license : "";
       if (!license.includes("Apache License") || !license.includes("Version 2.0")) throw fail("ai_local_license_unverified");
-      return { digest: shown.digest || null, license: "Apache-2.0" };
+      const digest = normalizeLocalDigest(shown.digest);
+      if (shown.digest != null && digest == null) throw fail("ai_local_digest_invalid");
+      return { digest, license: "Apache-2.0" };
     });
   }
 
@@ -378,11 +395,12 @@ class AIAdvisor {
     const response = await this._localRequest("/api/tags", null, "GET", config);
     if (!Array.isArray(response.models)) throw fail("ai_models_invalid");
     const model = response.models.find((item) => item?.name === config.model);
-    if (!model || typeof model.digest !== "string" || !/^(sha256:)?[a-f0-9]{64}$/i.test(model.digest)) throw fail("ai_local_digest_invalid");
+    const digest = normalizeLocalDigest(model?.digest);
+    if (!digest) throw fail("ai_local_digest_invalid");
     if (!Number.isSafeInteger(model.size) || model.size <= 0 || model.size > 2 * 1024 ** 3) throw fail("ai_local_size_unverified");
     const identity = await this._localModelIdentity(model.name, config);
-    if (identity.digest && identity.digest !== model.digest) throw fail("ai_local_digest_mismatch");
-    return { ...identity, digest: model.digest, sizeBytes: model.size };
+    if (identity.digest && identity.digest !== digest) throw fail("ai_local_digest_mismatch");
+    return { ...identity, digest, sizeBytes: model.size };
   }
 
   async recommend({ id, version, locale } = {}) {
@@ -394,7 +412,7 @@ class AIAdvisor {
     if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id) || !Number.isInteger(version) || version < 1) throw fail("ai_setup_ref_invalid");
     const setup = this.setupStore.getVersion(id, version);
     if (!setup) throw fail("setup_not_found");
-    if (this.state.recommendations.some((row) => row.setupId === id && row.version === version)) {
+    if (this.state.recommendations.some((row) => row.setupId === id && row.version === version && row.status !== "error")) {
       throw fail("ai_recommendation_exists");
     }
     if (this.now() - this.state.lastRequestAt < 10000) throw fail("ai_rate_limited");

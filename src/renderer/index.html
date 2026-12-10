@@ -45,7 +45,7 @@
           <div class="win-btns" id="winBtns">
             <button id="btnMin">–</button>
             <button id="btnMax">□</button>
-            <button id="btnClose">×</button>
+            <button id="btnClose" type="button" aria-label="Close window">×</button>
           </div>
         </div>
       </header>
@@ -135,10 +135,10 @@
       </button>
     </aside>
 
-    <section class="panel glass" id="panel" hidden>
+    <section class="panel glass" id="panel" role="dialog" aria-labelledby="panelTitle" hidden>
       <header class="panel-h">
         <h2 id="panelTitle">Settings</h2>
-        <button class="orb sm" id="panelClose">✕</button>
+        <button class="orb sm" id="panelClose" type="button" aria-label="Close">✕</button>
       </header>
       <div id="panelBody"></div>
       <footer class="panel-foot" id="panelFoot" hidden></footer>

@@ -406,15 +406,20 @@ button {
 }
 .win-btns {
   display: none;
-  gap: 8px;
+  gap: 4px;
   margin-left: 4px;
 }
 .win-btns button {
-  width: 12px;
-  height: 12px;
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.28);
-  font-size: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: #171717;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
   padding: 0;
 }
 .win-btns #btnMin { background: #febc2e; }
@@ -657,7 +662,9 @@ body.mac .chrome {
   position: fixed;
   right: 28px;
   top: 88px;
-  width: 320px;
+  width: min(320px, calc(100vw - 48px));
+  max-height: calc(100vh - 100px);
+  overflow-y: auto;
   border-radius: 28px;
   z-index: 6;
   padding: 10px 8px 12px;
@@ -716,7 +723,14 @@ body.mac .chrome {
 .sheet.glass {
   background: var(--panel);
 }
+#panel, #sheet, #backdrop {
+  -webkit-app-region: no-drag;
+}
 #panelClose {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  cursor: pointer;
   position: relative;
   z-index: 9;
   font-size: 15px;
@@ -726,7 +740,7 @@ body.mac .chrome {
   overflow-x: hidden;
   min-height: 0;
   flex: 1 1 auto;
-  max-height: calc(100vh - 220px);
+  overscroll-behavior: contain;
   padding-right: 4px;
   scrollbar-width: thin;
   scrollbar-color: var(--scroll) transparent;
@@ -2323,3 +2337,38 @@ details.adv[open] > summary {
 #executionResetOpen, #executionShowToken { margin-top: 10px; }
 #executionResetBox { margin-top: 10px; }
 #executionNewTokenBox { margin-top: 10px; }
+
+.settings-save-status:not(:empty) { flex: 1 0 100%; overflow-wrap: anywhere; }
+
+.research-version-list {
+  max-height: 12rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.research-version-list label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.research-version-list input[type="checkbox"] { width: 1rem; height: 1rem; flex: none; }
+
+#settingsDone { margin-inline-start: auto; }
+#panelClose:focus-visible, #sheetClose:focus-visible, #btnClose:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.settings-setup-summary, .settings-setup-more > summary { cursor: pointer; padding-block: 6px; }
+.settings-setup-summary .settings-setup-active { margin-inline-start: 8px; overflow-wrap: anywhere; }
+.settings-setup-more { margin-block: 8px; }
+.settings-setup-card > .hint { margin-block: 6px; }
+
+.research-action-message:empty { display: none; }
+.research-paper-balance { max-width: 220px; }
+
+/* A save confirmation must stand apart from ordinary hints. */
+.hint.save-confirmed { color: var(--chip-ink); font-weight: 600; }
+.save-confirmed::before { content: "✓"; display: inline-block; margin-inline-end: 0.45em; }

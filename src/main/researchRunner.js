@@ -67,9 +67,13 @@ function validateBars(input, timeframe, { now = Date.now() } = {}) {
 function datasetHash(bars) { return crypto.createHash("sha256").update(stable(bars)).digest("hex"); }
 function isContiguous(bars, index, timeframe, lookback) {
   const interval = INTERVAL_MS[timeframe];
-  const from = Math.max(1, index - lookback + 1);
+  const from = Math.max(1, index - lookback + 2);
   for (let i = from; i <= index; i += 1) if (bars[i].openTs - bars[i - 1].openTs !== interval) return false;
   return true;
+}
+function signalLookback(settings) {
+  return Math.max(settings.slowPeriod, settings.fastPeriod + settings.confirmCount + 1,
+    settings.minOpeningAtr > 0 ? 15 : 0);
 }
 function makeRisk(settings) {
   return new Risk({
@@ -84,11 +88,12 @@ function makeStats(run) {
 }
 
 class ReplayBook {
-  constructor({ setup, startingBalance, run, onChange = () => {} }) {
+  constructor({ setup, startingBalance, run, onChange = () => {}, now = Date.now }) {
     this.setup = setup;
     this.settings = setup.settings;
     this.run = run;
     this.onChange = onChange;
+    this.now = now;
     this.risk = makeRisk(this.settings);
     this.broker = new PaperBroker({ startingBalance });
     if (run?.paperState) this.restore(run.paperState);
@@ -122,7 +127,7 @@ class ReplayBook {
   }
 
   async advance(bar, { canEnter = true } = {}) {
-    const validated = validateBars([bar], this.settings.timeframe)[0];
+    const validated = validateBars([bar], this.settings.timeframe, { now: this.now() })[0];
     const last = this.bars.at(-1);
     if (last && validated.openTs <= last.openTs) return null;
     this.bars.push(validated);
@@ -146,10 +151,12 @@ class ReplayBook {
       }
     }
     const index = this.bars.length - 1;
-    const lookback = Math.max(this.settings.slowPeriod, this.settings.confirmCount + 2);
+    const lookback = signalLookback(this.settings);
     if (!canEnter || this.run.trades.length >= MAX_TRADES || this.broker.openBet || !this.risk.canOpen() || !isContiguous(this.bars, index, this.settings.timeframe, lookback)) return null;
+    const entryTs = validated.closeTs + 1;
     const dailyLimit = Number(this.settings.dailyLossLimitUsd) || 0;
-    if (dailyLimit > 0 && -this._dailyPnl(validated.closeTs) >= dailyLimit - 1e-9) return null;
+    const dailyPnl = dailyLimit > 0 ? this._dailyPnl(entryTs) : 0;
+    if (dailyLimit > 0 && -dailyPnl >= dailyLimit - 1e-9) return null;
     if (!this.risk.budgetAllows(ASSUMED_PRICE, FEE_SCHEDULE)) return null;
     const strategy = getStrategy(this.settings.strategyId);
     const signal = strategy.evaluate(this.bars, index, {
@@ -165,8 +172,8 @@ class ReplayBook {
     if (!signal.signal || ASSUMED_PRICE > Number(this.settings.maxEntryPrice)) return signal;
     const sizeUsd = this.risk.size(ASSUMED_PRICE, FEE_SCHEDULE).toFixed(2);
     const prospectiveCost = Math.ceil((Number(sizeUsd) + this.broker.feeOn(sizeUsd, ASSUMED_PRICE, FEE_SCHEDULE)) * 100 - 1e-9) / 100;
-    if (dailyLimit > 0 && prospectiveCost > Math.max(0, dailyLimit + this._dailyPnl(validated.closeTs)) + 1e-9) return null;
-    const round = { strike: validated.close, openTs: validated.closeTs + 1, closeTs: validated.closeTs + interval };
+    if (dailyLimit > 0 && prospectiveCost > Math.max(0, dailyLimit + dailyPnl) + 1e-9) return null;
+    const round = { strike: validated.close, openTs: entryTs, closeTs: validated.closeTs + interval };
     try {
       const bet = await this.broker.marketBuy({
         side: signal.signal, sizeUsd,
@@ -174,9 +181,9 @@ class ReplayBook {
         round, price: ASSUMED_PRICE, quoteSource: "assumed_0.50",
         feeRate: FEE_SCHEDULE.rate, feeExponent: FEE_SCHEDULE.exponent,
       });
-      bet.placedAt = validated.closeTs;
-      bet.openedAtIso = new Date(validated.closeTs).toISOString();
-      this.broker.openBet.placedAt = validated.closeTs;
+      bet.placedAt = entryTs;
+      bet.openedAtIso = new Date(entryTs).toISOString();
+      this.broker.openBet.placedAt = entryTs;
       this.broker.openBet.openedAtIso = bet.openedAtIso;
     } catch (error) {
       if (error.code !== "insufficient_balance") throw error;
@@ -206,6 +213,7 @@ class ResearchRunner {
     this.durableState = structuredClone(this.store.value);
     this.queue = Promise.resolve();
     this.disposed = false;
+    this.restoreRetry = null;
     for (const method of ["runBacktest", "startPaperRuns", "stopPaperRun", "setResearchContext"]) {
       const call = this[method].bind(this);
       this[method] = (input) => {
@@ -246,15 +254,25 @@ class ResearchRunner {
     return setupCapture(row);
   }
 
-  async _historicalBars(setup, provided) {
+  async _historicalBars(setup, provided, request) {
+    const { sampleSize = MAX_DATA_BARS, toTs = null } = request || {};
     if (provided != null) return validateBars(provided, setup.settings.timeframe, { now: this.now() });
     const market = this.engine?.market;
-    if (market && market.symbol === setup.settings.symbol && market.timeframe === setup.settings.timeframe && market.bars?.length) {
-      return validateBars(market.bars, setup.settings.timeframe, { now: this.now() });
+    const interval = INTERVAL_MS[setup.settings.timeframe];
+    const latestClosedBoundary = Math.floor(this.now() / interval) * interval;
+    const end = Math.min(toTs ?? latestClosedBoundary, latestClosedBoundary);
+    if (market?.symbol === setup.settings.symbol && market.timeframe === setup.settings.timeframe) {
+      // AI holdout requests the same available dataset for both setups and
+      // doesn't specify a date/sample. Preserve its cache-based dataset choice.
+      if (!request && market.bars?.length) return validateBars(market.bars, setup.settings.timeframe, { now: this.now() });
+      const cache = (market.bars || []).filter((bar) => bar.closeTs < end && bar.closed !== false).slice(-sampleSize);
+      const complete = cache.length === sampleSize && cache.at(-1).closeTs === end - 1 &&
+        cache.every((bar, i) => bar.openTs === end - (sampleSize - i) * interval);
+      if (complete) return validateBars(cache, setup.settings.timeframe, { now: this.now() });
     }
     const client = this.marketFactory({ symbol: setup.settings.symbol, timeframe: setup.settings.timeframe });
     try {
-      const bars = await client.loadHistory(MAX_DATA_BARS, { emitHistory: false });
+      const bars = await client.loadHistory(sampleSize, { emitHistory: false, beforeTs: end });
       return validateBars(bars, setup.settings.timeframe, { now: this.now() });
     } finally { client.stop?.(); }
   }
@@ -265,11 +283,8 @@ class ResearchRunner {
     try {
       const setup = this._getVersion(input.id, input.version);
       const startingBalance = validateBalance(input.startingBalance);
-      let bars = await this._historicalBars(setup, input.bars);
       const sampleSize = input.sampleSize == null ? MAX_DATA_BARS : Number(input.sampleSize);
       if (!Number.isInteger(sampleSize) || sampleSize < 1 || sampleSize > MAX_DATA_BARS) throw fail("invalid_research_sample");
-      bars = bars.slice(-sampleSize);
-      if (!bars.length) throw fail("research_no_data");
       const interval = INTERVAL_MS[setup.settings.timeframe];
       const fromTs = input.fromTs == null ? null : Number(input.fromTs);
       const toTs = input.toTs == null ? null : Number(input.toTs);
@@ -278,24 +293,42 @@ class ResearchRunner {
           (fromTs != null && fromTs % interval !== 0) || (toTs != null && toTs % interval !== 0) ||
           (fromTs != null && toTs != null && fromTs > toTs)) throw fail("invalid_research_period");
       if (fromTs != null && toTs != null && toTs - fromTs > 20 * 365.25 * 86400_000) throw fail("invalid_research_period");
-      const allBars = bars;
-      const hashBars = allBars;
+      if (toTs === 0 || (fromTs != null && fromTs === toTs)) throw fail("research_no_data");
+      // MA and ATR warm-up precedes the measured sample. It never opens trades.
+      // EMA is seeded from a longer history where available, but remains a finite replay.
+      const lookback = signalLookback(setup.settings);
+      const warmupLimit = input.bars != null && fromTs != null ? MAX_DATA_BARS
+        : setup.settings.maType === "EMA" ? 5 * lookback : lookback;
+      const bars = await this._historicalBars(setup, input.bars, {
+        sampleSize: Math.min(MAX_DATA_BARS, sampleSize + warmupLimit), toTs,
+      });
+      const eligible = bars.filter((bar) => toTs == null || bar.closeTs < toTs);
+      const reportBars = eligible.filter((bar) => fromTs == null || bar.openTs >= fromTs).slice(-sampleSize);
+      if (!reportBars.length) throw fail("research_no_data");
+      const sampleStart = eligible.length - reportBars.length;
+      const warmupCount = Math.min(warmupLimit, MAX_DATA_BARS - reportBars.length, sampleStart);
+      const warmupBars = eligible.slice(sampleStart - warmupCount, sampleStart);
+      const allBars = [...warmupBars, ...reportBars];
       const run = {
         id: crypto.randomUUID(), mode: "backtest", status: "complete", setup,
         startingBalance, createdAt: new Date(this.now()).toISOString(),
         fromTs, toTs, bars: allBars, trades: [], approximate: true,
-        datasetHash: datasetHash(hashBars), report: null,
+        datasetHash: datasetHash(allBars), report: null,
         tickSize: this.engine?.symbols?.find((row) => row.id === setup.settings.symbol)?.tickSize || fallbackTick(setup.settings.symbol),
       };
-      const engineBars = allBars.filter((bar) => (toTs == null || bar.closeTs <= toTs));
-      const replay = new ReplayBook({ setup, startingBalance, run });
+      const replay = new ReplayBook({ setup, startingBalance, run, now: this.now });
       replay.bars = [];
-      for (let i = 0; i < engineBars.length; i += 1) {
-        const inRange = fromTs == null || engineBars[i].openTs >= fromTs;
-        await replay.advance(engineBars[i], { canEnter: inRange });
+      for (let i = 0; i < allBars.length; i += 1) {
+        const bar = allBars[i];
+        const inRange = i >= warmupBars.length;
+        const hasSettlementBar = allBars[i + 1]?.openTs === bar.closeTs + 1;
+        // A gap invalidates the indicator state. Do not carry an EMA over an
+        // unknown interval or infer a return from a different round.
+        if (i > 0 && allBars[i - 1].closeTs + 1 !== bar.openTs) replay.bars = [];
+        await replay.advance(bar, { canEnter: inRange && hasSettlementBar });
       }
-      const reportBars = engineBars.filter((bar) => (fromTs == null || bar.openTs >= fromTs) && (toTs == null || bar.closeTs <= toTs));
-      run.period = { fromTs: reportBars[0]?.openTs ?? null, toTs: reportBars.at(-1)?.closeTs ?? null, bars: reportBars.length };
+      run.period = { fromTs: reportBars[0]?.openTs ?? null, toTs: reportBars.at(-1)?.closeTs ?? null, bars: reportBars.length, warmupBars: warmupBars.length, requestedBars: sampleSize,
+        missingBars: (reportBars.at(-1).openTs - reportBars[0].openTs) / interval + 1 - reportBars.length };
       run.stats = makeStats(run);
       run.paperState = replay.state();
       run.bars = allBars;
@@ -325,29 +358,43 @@ class ResearchRunner {
     if (!stream) {
       if (this.streams.size >= STREAM_LIMIT) throw fail("research_stream_limit");
       const market = this.marketFactory({ symbol: setup.settings.symbol, timeframe: setup.settings.timeframe });
-      stream = { key, market, owned: true, runs: new Set(), unsubscribe: null, starting: null, queue: Promise.resolve() };
+      stream = { key, market, owned: true, runs: new Set(), unsubscribe: null, started: false, queue: Promise.resolve() };
       this._bindStream(stream);
       this.streams.set(key, stream);
     }
-    stream.runs.add(run.id);
-    const market = stream.market;
-    const period = setup.settings.slowPeriod;
-    if ((market.bars?.length || 0) < period) await market.loadHistory?.(MAX_DATA_BARS, { emitHistory: false });
-    const seed = validateBars(market.bars || [], setup.settings.timeframe, { now: this.now() }).slice(-MAX_DATA_BARS);
-    const replay = this.runners.get(run.id);
-    if (!replay.bars.length) replay.bars = seed;
-    else {
-      const latest = replay.bars.at(-1)?.openTs || 0;
-      for (const bar of seed) {
-        if (bar.openTs <= latest) continue;
-        await replay.advance(bar, { canEnter: false });
+    try {
+      const market = stream.market;
+      const period = setup.settings.slowPeriod;
+      if ((market.bars?.length || 0) < period) await market.loadHistory?.(MAX_DATA_BARS, { emitHistory: false });
+      const seed = validateBars(market.bars || [], setup.settings.timeframe, { now: this.now() }).slice(-MAX_DATA_BARS);
+      const replay = this.runners.get(run.id);
+      if (!replay.bars.length) replay.bars = seed;
+      else {
+        const latest = replay.bars.at(-1)?.openTs || 0;
+        for (const bar of seed) {
+          if (bar.openTs <= latest) continue;
+          await replay.advance(bar, { canEnter: false });
+        }
       }
-    }
-    const current = this.store.value.runs.find((row) => row.id === run.id);
-    current.bars = replay.bars;
-    current.paperState = replay.state();
-    if (stream.owned && this.contextActive && !stream.starting) {
-      stream.starting = Promise.resolve(market.start()).finally(() => { stream.starting = null; });
+      const current = this.store.value.runs.find((row) => row.id === run.id);
+      current.bars = replay.bars;
+      current.paperState = replay.state();
+      current.stats = makeStats(current);
+      if (current.running || current.paperState.openBet) {
+        stream.runs.add(run.id);
+        if (stream.owned && this.contextActive && !stream.started) {
+          await market.start?.();
+          stream.started = true;
+        }
+      } else {
+        stream.runs.delete(run.id);
+        await this._releaseStreamIfIdle(stream);
+      }
+    } catch (error) {
+      // A failed acquisition must not mark a restored run as subscribed.
+      stream.runs.delete(run.id);
+      await this._releaseStreamIfIdle(stream);
+      throw error;
     }
   }
 
@@ -420,7 +467,7 @@ class ResearchRunner {
     const keys = new Set(captured.map((setup) => this._streamKey(setup)));
     const active = this.store.value.runs.filter((run) => run.mode === "paper" && (run.running || run.paperState?.openBet));
     const totalActive = active.length + captured.length;
-    if (totalActive > STREAM_LIMIT) throw fail("research_run_limit");
+    if (totalActive > STREAM_LIMIT) throw fail("research_active_limit");
     if (new Set(captured.map((setup) => `${setup.id}:${setup.version}`)).size !== captured.length) throw fail("duplicate_research_setup");
     if (this.store.value.runs.length + captured.length > MAX_RUNS) throw fail("research_run_limit");
     if (this.streams.size + [...keys].filter((key) => !this.streams.has(key)).length > STREAM_LIMIT) throw fail("research_stream_limit");
@@ -467,19 +514,50 @@ class ResearchRunner {
 
   async setResearchContext({ active = false } = {}) {
     this.contextActive = Boolean(active);
+    return this._applyResearchContext();
+  }
+
+  async _applyResearchContext() {
+    if (this.restoreRetry) clearTimeout(this.restoreRetry);
+    this.restoreRetry = null;
     if (this.contextActive) {
-      for (const run of this.store.value.runs) {
-        if (run.mode === "paper" && run.paperState?.openBet && ![...this.streams.values()].some((stream) => stream.runs.has(run.id))) {
+      let retry = false;
+      const pending = this.store.value.runs.filter((run) => run.mode === "paper" && run.paperState?.openBet);
+      for (const run of pending) {
+        if (!this.contextActive) break;
+        if ([...this.streams.values()].some((stream) => stream.runs.has(run.id))) continue;
+        try {
           await this._acquireStream(run.setup, run);
+          // Settlements replayed from history must survive even if no feed event
+          // arrives (including immediately closing the app after catch-up).
+          this._persist();
+        } catch (error) {
+          retry = true;
+          const stream = this.streams.get(this._streamKey(run.setup));
+          if (stream) {
+            stream.runs.delete(run.id);
+            await this._releaseStreamIfIdle(stream);
+          }
+          this.onEvent({ type: "research_error", payload: { error: error.code || "research_stream_error", runId: run.id } });
         }
       }
       for (const stream of this.streams.values()) {
-        if (stream.owned && [...stream.runs].some((id) => {
+        if (this.contextActive && stream.owned && !stream.started && [...stream.runs].some((id) => {
           const run = this.store.value.runs.find((item) => item.id === id);
           return run?.running || run?.paperState?.openBet;
         })) {
           await stream.market.start?.();
+          stream.started = true;
         }
+      }
+      if (retry && this.contextActive && !this.disposed) {
+        this.restoreRetry = setTimeout(() => {
+          this.restoreRetry = null;
+          if (this.contextActive && !this.disposed) {
+            this._serial(() => this.contextActive && this._applyResearchContext()).catch(() => {});
+          }
+        }, 5000);
+        this.restoreRetry.unref?.();
       }
       return true;
     }
@@ -510,6 +588,9 @@ class ResearchRunner {
       openBet: run.paperState?.openBet ? structuredClone(run.paperState.openBet) : null,
       stats: run.stats || makeStats(run), trades: structuredClone(run.trades),
       datasetHash: run.datasetHash || null, approximate: true, period: run.period || null,
+      model: { entryPrice: ASSUMED_PRICE, feeRate: FEE_SCHEDULE.rate, feeExponent: FEE_SCHEDULE.exponent,
+        tickSize: run.tickSize ?? fallbackTick(run.setup.settings.symbol),
+        settlement: "underlying_candle_close", ignoredExecutionSettings: ["entryStyle", "holdSeconds"] },
       error: run.error || null,
     };
   }
@@ -536,7 +617,7 @@ class ResearchRunner {
     } else since = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
     const runs = this.store.value.runs.filter((run) => !id || run.id === id).map((run) => {
       const trades = run.trades.filter((trade) => Number(trade.ts) >= since && Number(trade.ts) <= now);
-      return { id: run.id, name: run.setup.name, mode: run.mode, period, fromTs: since, toTs: now,
+      return { id: run.id, name: run.setup.name, version: run.setup.version, startingBalance: run.startingBalance, mode: run.mode, period, fromTs: since, toTs: now,
         stats: computeStats(trades.map((trade) => ({ ...trade, type: "settled", book: "paper", settlementStatus: "final" })), { book: "paper", maxSteps: run.setup.settings.maxSteps }),
         approximate: true };
     });
@@ -561,6 +642,8 @@ class ResearchRunner {
 
   dispose() {
     this.disposed = true;
+    if (this.restoreRetry) clearTimeout(this.restoreRetry);
+    this.restoreRetry = null;
     for (const stream of this.streams.values()) {
       stream.unsubscribe?.();
       if (stream.owned) stream.market.stop?.();

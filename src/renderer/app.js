@@ -72,6 +72,10 @@
       el.textContent = t(el.dataset.i18n);
     });
     document.documentElement.lang = state.locale;
+    $("panelClose").setAttribute("aria-label", t("close"));
+    $("panelClose").title = t("close");
+    $("btnClose").setAttribute("aria-label", t("closeWindow"));
+    $("btnClose").title = t("closeWindow");
     const menu = $("btnMenu");
     if (menu) menu.title = t("menu");
     const lamp = $("statusLamp");
@@ -806,7 +810,19 @@
     el.style.top = `${top}px`;
   }
 
+  function confirmPanelDismissal() {
+    const kind = state.panelKind;
+    if (kind === "settings" && (state.savingPanel || state.setupBusy)) return false;
+    const dirty = (kind === "settings" && (setupDraftChanged() || state.telegramDraftDirty || $("panelBody").dataset.groupSaveError === "true")) ||
+      (kind === "ai" && (state.aiDirtyFields?.size || $("aiApiKey")?.value));
+    return !dirty || window.confirm(t("discardPanelChanges"));
+  }
+
   function closePanel() {
+    if (!confirmPanelDismissal()) return false;
+    state.telegramDraftDirty = false;
+    const returnFocus = state.panelTrigger;
+    state.panelTrigger = null;
     clearInterval(state.depositTimer);
     state.depositTimer = 0;
     clearInterval(state.telegramTimer);
@@ -820,6 +836,8 @@
     $("panel").hidden = true;
     state.setupRequestId += 1;
     state.panelKind = null;
+    $("panelBody").removeAttribute("data-panel-kind");
+    highlightPanel("chart");
     state.panelKey = "";
     $("backdrop").hidden = true;
     const foot = $("panelFoot");
@@ -828,10 +846,39 @@
       foot.innerHTML = "";
     }
     closeMenus();
+    hideTip();
+    returnFocus?.focus({ preventScroll: true });
+    return true;
   }
 
-  function researchMessage(message, isError = false) {
-    const output = $("researchStatusMessage");
+  function researchError(error) {
+    // The Electron bridge wraps thrown codes in an IPC exception. Never expose
+    // transport messages (or remote response bodies) to the user.
+    const source = String(error?.reason || error?.code || error?.message || "");
+    const code = source.match(/\b(?:invalid_research_|duplicate_research_|research_)[a-z_]+\b/)?.[0]
+      || source.match(/\b(?:setup_not_found|invalid_starting_balance)\b/)?.[0];
+    const key = {
+      research_no_data: "researchNoData",
+      research_run_limit: "researchRunLimit",
+      research_stream_limit: "researchStreamLimit",
+      research_owner_inactive: "researchOwnerInactive",
+      research_run_not_found: "researchRunMissing",
+      research_busy: "researchBusyError",
+      research_stream_error: "researchStreamError",
+      invalid_research_bar: "researchStreamError",
+      invalid_research_bars: "researchStreamError",
+      invalid_research_period: "researchPeriodError",
+      invalid_research_sample: "researchInvalidSample",
+      invalid_research_setups: "researchMaxSetups",
+      duplicate_research_setup: "researchDuplicateSetup",
+      invalid_starting_balance: "researchInvalidBalance",
+      setup_not_found: "researchSetupMissing",
+    }[code];
+    return t(key || "researchFailed");
+  }
+
+  function researchMessage(message, isError = false, outputId = "researchStatusMessage") {
+    const output = $(outputId);
     if (!output) return;
     output.textContent = message || "";
     output.classList.toggle("warn", Boolean(isError));
@@ -858,10 +905,10 @@
   }
 
   function aiActionMessage(reply, fallback = t("aiFailed")) {
-    const reason = reply?.lastreason || reply?.reason || reply?.error;
+    const reason = reply?.lastreason || reply?.reason || reply?.error || reply?.code || reply?.message?.match(/\bai_[a-z0-9_]+\b/)?.[0];
     if (typeof reason !== "string" || !reason) return fallback;
     const localized = t(`aiError_${reason}`);
-    return localized === `aiError_${reason}` ? reason : localized;
+    return localized === `aiError_${reason}` ? fallback : localized;
   }
 
   function aiSetMessage(message, isError = false) {
@@ -1063,7 +1110,11 @@
       modelSelect.appendChild(option);
       updateAiProviderFields();
     };
-    $("aiModelSelect").onchange = () => { if ($("aiModelSelect").value) $("aiModel").value = $("aiModelSelect").value; };
+    $("aiModelSelect").onchange = () => {
+      if (!$("aiModelSelect").value) return;
+      $("aiModel").value = $("aiModelSelect").value;
+      state.aiDirtyFields.add("aiModel");
+    };
     if (typeof window.vespera?.listSetups === "function") {
       try {
         const library = await window.vespera.listSetups();
@@ -1114,16 +1165,17 @@
       };
       const key = $("aiApiKey").value;
       if (key) input.key = key;
-      $("aiApiKey").value = "";
       aiSetBusy(true);
       try {
         if (typeof window.vespera?.aiConfigure !== "function") throw new Error(t("aiUnavailable"));
         const result = await window.vespera.aiConfigure(input);
         if (!result || result.ok === false) { aiSetMessage(aiActionMessage(result), true); return; }
+        if (requestId !== state.aiRequestId) return;
+        $("aiApiKey").value = "";
         state.aiDirtyFields.clear();
         aiSetMessage(aiActionMessage(result, t("aiSettingsSaved")));
         await refreshAiStatus(requestId);
-      } catch { aiSetMessage(t("aiFailed"), true); }
+      } catch (error) { aiSetMessage(aiActionMessage(error), true); }
       finally { aiSetBusy(false); }
     };
     $("aiLoadModelsButton").onclick = async () => {
@@ -1154,7 +1206,7 @@
         if (!result.models?.length) throw new Error(t("aiNoModels"));
         select.value = [...select.options].some((option) => option.value === currentModel) ? currentModel : "";
         aiSetMessage("");
-      } catch { aiSetMessage(t("aiFailed"), true); }
+      } catch (error) { aiSetMessage(aiActionMessage(error), true); }
       finally { aiSetBusy(false); }
     };
     $("aiRequestButton").onclick = async () => {
@@ -1169,7 +1221,7 @@
         aiSetMessage(t("aiRequest"));
         state.aiRecommendationsKey = "";
         await refreshAiStatus(requestId);
-      } catch { aiSetMessage(t("aiFailed"), true); }
+      } catch (error) { aiSetMessage(aiActionMessage(error), true); }
       finally { aiSetBusy(false); }
     };
     $("aiLocalPullButton").onclick = async () => {
@@ -1186,7 +1238,7 @@
         updateAiProviderFields();
         aiSetMessage(aiActionMessage(result, t("aiLocalPull")));
         await refreshAiStatus(requestId);
-      } catch { aiSetMessage(t("aiFailed"), true); }
+      } catch (error) { aiSetMessage(aiActionMessage(error), true); }
       finally { aiSetBusy(false); }
     };
     await refreshAiStatus(requestId);
@@ -1205,7 +1257,7 @@
       aiSetMessage(t("aiCandidateCreated"));
       state.aiRecommendationsKey = "";
       await refreshAiStatus();
-    } catch { aiSetMessage(t("aiFailed"), true); }
+    } catch (error) { aiSetMessage(aiActionMessage(error), true); }
     finally { aiSetBusy(false); }
   }
 
@@ -1220,13 +1272,13 @@
       if (!result || result.ok === false) { aiSetMessage(aiActionMessage(result), true); return; }
       aiSetMessage(t("aiBacktestDone"));
       await refreshAiStatus();
-    } catch { aiSetMessage(t("aiFailed"), true); }
+    } catch (error) { aiSetMessage(aiActionMessage(error), true); }
     finally { aiSetBusy(false); }
   }
 
-  function researchSetupsHtml(select, multiple) {
+  function researchSetupsHtml(select) {
     if (!select) return;
-    const previous = multiple ? new Set(state.researchSelectedPaper) : new Set([select.value]);
+    const previous = select.value;
     const rows = state.researchSetups.flatMap((setup) => (setup.versions || []).map((version) => ({ setup, version })));
     select.replaceChildren();
     if (!rows.length) {
@@ -1241,10 +1293,27 @@
       const option = document.createElement("option");
       option.value = `${setup.id}\u0000${version.version}`;
       option.textContent = `${version.name || setup.name || t("setupActive")} · v${version.version}`;
-      option.selected = previous.has(option.value);
+      option.selected = previous === option.value;
       select.appendChild(option);
     });
-    if (!multiple && !select.value) select.selectedIndex = 0;
+    if (!select.value) select.selectedIndex = 0;
+  }
+
+  function renderResearchPaperVersions(container) {
+    container.replaceChildren();
+    const selected = new Set(state.researchSelectedPaper);
+    for (const setup of state.researchSetups) {
+      for (const version of setup.versions || []) {
+        const label = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.value = `${setup.id}\u0000${version.version}`;
+        checkbox.checked = selected.has(checkbox.value);
+        label.append(checkbox, document.createTextNode(`${version.name || setup.name || t("setupActive")} · v${version.version}`));
+        container.append(label);
+      }
+    }
+    if (!container.childElementCount) container.textContent = t("researchNoSetups");
   }
 
   function researchStat(run, names) {
@@ -1262,7 +1331,7 @@
     if (metric === "fees") return researchStat(run, ["fees", "totalFees"]);
     if (metric === "winRate") return researchStat(run, ["winRate"]);
     if (metric === "trades") {
-      const trades = run?.trades ?? run?.stats?.trades ?? run?.stats?.tradeCount;
+      const trades = run?.trades ?? run?.stats?.trades ?? run?.stats?.tradeCount ?? run?.stats?.count;
       return Array.isArray(trades) ? trades.length : Number.isFinite(Number(trades)) ? Number(trades) : null;
     }
     return null;
@@ -1294,10 +1363,10 @@
       const winRate = researchMetric(run, "winRate");
       const versionNumber = run.version ?? run.setup?.version;
       const version = versionNumber == null ? "—" : `v${versionNumber}`;
-      const period = run.period && typeof run.period === "object" ? `${run.period.bars ?? 0} ${t("researchSamples")}${run.period.fromTs != null ? ` · ${new Date(run.period.fromTs).toLocaleDateString(state.locale)}` : ""}${run.period.toTs != null ? ` – ${new Date(run.period.toTs).toLocaleDateString(state.locale)}` : ""}` : "—";
+      const period = run.period && typeof run.period === "object" ? `${run.period.bars ?? 0} ${t("researchSamples")}${run.period.fromTs != null ? ` · ${new Date(run.period.fromTs).toLocaleDateString(state.locale, { timeZone: "UTC" })}` : ""}${run.period.toTs != null ? ` – ${new Date(run.period.toTs).toLocaleDateString(state.locale, { timeZone: "UTC" })}` : ""}` : "—";
       const hash = run.datasetHash ? `<span class="research-hash" title="${esc(run.datasetHash)}">${esc(String(run.datasetHash))}</span>` : "—";
       const status = run.running || run.status === "running" ? t("researchRunning")
-        : run.status === "error" && run.error ? esc(run.error)
+        : run.status === "error" ? esc(researchError({ code: run.error }))
           : run.status === "stopped" ? t("researchStoppedStatus")
             : run.status === "complete" || !run.status ? t("researchComplete") : esc(run.status);
       const approximate = run.approximate ? `<span class="research-approx-badge">${t("researchApproximate")}</span>` : "";
@@ -1326,10 +1395,10 @@
         button.disabled = true;
         try {
           const result = await window.vespera.stopPaperRun({ id: button.dataset.researchStop });
-          if (result?.ok === false) throw new Error(result.message || result.reason || t("researchFailed"));
+          if (result?.ok === false) throw result;
           researchMessage(t("researchStopped"));
           await refreshResearchStatus();
-        } catch (error) { researchMessage(error.message || t("researchFailed"), true); }
+        } catch (error) { researchMessage(researchError(error), true); }
         finally { button.disabled = false; }
       };
     });
@@ -1348,7 +1417,9 @@
       host.innerHTML = `<div class="research-table-wrap"><table class="research-table research-report-table"><thead><tr><th>${t("researchRun")}</th><th>${t("researchTrades")}</th><th>${t("researchWinRate")}</th><th>${t("researchNetPnl")}</th><th>${t("researchFees")}</th><th>${t("researchDrawdown")}</th></tr></thead><tbody>${runs.map((run) => {
         const stats = run.stats || {};
         const pnl = Number(stats.pnl);
-        return `<tr><td>${esc(run.name || run.id)}<small>${researchModeLabel(run.mode)}</small></td><td>${esc(stats.count ?? 0)}</td><td>${stats.winRate == null ? "—" : `${researchNumber(Number(stats.winRate) * 100)}%`}</td><td class="${pnl < 0 ? "neg" : "pos"}">${Number.isFinite(pnl) ? researchUsd(pnl) : "—"}</td><td>${researchUsd(stats.fees)}</td><td>${researchUsd(stats.maxDrawdown)}</td></tr>`;
+        const version = Number(run.setup?.version ?? run.setupVersion ?? state.researchRuns.find((item) => item.id === run.id)?.setup?.version);
+        const modeAndVersion = `${researchModeLabel(run.mode)}${Number.isInteger(version) && version > 0 ? ` · v${version}` : ""}`;
+        return `<tr><td>${esc(run.name || run.id)}<small>${modeAndVersion}</small></td><td>${esc(stats.count ?? 0)}</td><td>${stats.winRate == null ? "—" : `${researchNumber(Number(stats.winRate) * 100)}%`}</td><td class="${pnl < 0 ? "neg" : "pos"}">${Number.isFinite(pnl) ? researchUsd(pnl) : "—"}</td><td>${researchUsd(stats.fees)}</td><td>${researchUsd(stats.maxDrawdown)}</td></tr>`;
       }).join("")}</tbody></table></div>`;
       return;
     }
@@ -1377,7 +1448,7 @@
     try {
       const result = await window.vespera.researchStatus();
       if (requestId !== state.researchRequestId || $("panelBody")?.dataset.panelKind !== "research") return;
-      if (!result || result.ok === false) throw new Error(result?.message || result?.reason || t("researchFailed"));
+      if (!result || result.ok === false) throw result || new Error(t("researchFailed"));
       state.researchRuns = Array.isArray(result.runs) ? result.runs : [];
       if (!state.researchPeriodInitialized && ["day", "week", "month"].includes(result.reportPeriod)) {
         state.researchPeriod = result.reportPeriod;
@@ -1389,14 +1460,14 @@
       if (streamEl) streamEl.textContent = t("researchStreams").replace("{count}", String(streams));
       renderResearchRuns();
     } catch (error) {
-      if (requestId === state.researchRequestId) researchMessage(error.message || t("researchFailed"), true);
+      if (requestId === state.researchRequestId) researchMessage(researchError(error), true);
     } finally { state.researchPolling = false; }
   }
 
-  async function refreshResearchReport(period = state.researchPeriod) {
+  async function refreshResearchReport(period = state.researchPeriod, { background = false } = {}) {
     const requestId = ++state.researchReportRequestId;
     const host = $("researchReport");
-    if (host) host.innerHTML = `<p class="hint">${t("researchLoading")}</p>`;
+    if (host && !background) host.innerHTML = `<p class="hint">${t("researchLoading")}</p>`;
     if (typeof window.vespera?.researchReport !== "function") {
       state.researchReport = null;
       renderResearchReport();
@@ -1405,14 +1476,14 @@
     try {
       const result = await window.vespera.researchReport({ period });
       if (requestId !== state.researchReportRequestId || $("panelBody")?.dataset.panelKind !== "research") return;
-      if (result?.ok === false) throw new Error(result.message || result.reason || t("researchFailed"));
+      if (result?.ok === false) throw result;
       state.researchReport = result;
       renderResearchReport();
     } catch (error) {
       if (requestId !== state.researchReportRequestId || $("panelBody")?.dataset.panelKind !== "research") return;
       state.researchReport = null;
       renderResearchReport();
-      researchMessage(error.message || t("researchFailed"), true);
+      researchMessage(researchError(error), true);
     }
   }
 
@@ -1422,6 +1493,13 @@
     const requestId = ++state.researchRequestId;
     const backtestSelect = $("researchBacktestSetup");
     const paperSelect = $("researchPaperSetups");
+    const isCurrent = () => requestId === state.researchRequestId && state.panelKind === "research";
+    const selectedPaper = () => [...paperSelect.querySelectorAll("input:checked")].map((input) => input.value);
+    const updateSelection = () => {
+      state.researchSelectedPaper = selectedPaper();
+      $("researchSelectionCount").textContent = t(state.researchSelectedPaper.length ? "researchSelectedCount" : "researchSelectedZero")
+        .replace("{count}", String(state.researchSelectedPaper.length));
+    };
     const actionButton = (id, busy) => {
       const button = $(id);
       if (button) button.disabled = Boolean(busy);
@@ -1430,28 +1508,33 @@
       if (typeof window.vespera?.listSetups !== "function") throw new Error(t("researchUnavailable"));
       const library = await window.vespera.listSetups();
       if (!library || library.ok === false) throw new Error(library?.message || library?.reason || t("researchFailed"));
+      if (!isCurrent()) return;
       state.researchSetups = Array.isArray(library.setups) ? library.setups : [];
-      researchSetupsHtml(backtestSelect, false);
-      researchSetupsHtml(paperSelect, true);
+      researchSetupsHtml(backtestSelect);
+      renderResearchPaperVersions(paperSelect);
     };
     try { await readLibrary(); }
     catch (error) {
-      researchSetupsHtml(backtestSelect, false);
-      researchSetupsHtml(paperSelect, true);
+      if (!isCurrent()) return;
+      state.researchSetups = [];
+      researchSetupsHtml(backtestSelect);
+      renderResearchPaperVersions(paperSelect);
       researchMessage(error.message || t("researchUnavailable"), true);
     }
-    if (requestId !== state.researchRequestId || body.dataset.panelKind !== "research") return;
+    if (!isCurrent()) return;
 
-    paperSelect.onchange = () => {
-      const values = [...paperSelect.selectedOptions].map((option) => option.value).filter(Boolean);
-      if (values.length > 10) {
-        values.slice(10).forEach((value) => { const option = [...paperSelect.options].find((item) => item.value === value); if (option) option.selected = false; });
-        researchMessage(t("researchMaxSetups"), true);
+    const backtestMessage = (message, error) => researchMessage(message, error, "researchBacktestMessage");
+    const paperMessage = (message, error) => researchMessage(message, error, "researchPaperMessage");
+    paperSelect.onchange = (event) => {
+      if (selectedPaper().length > 10) {
+        event.target.checked = false;
+        paperMessage(t("researchMaxSetups"), true);
+      } else {
+        if ($("researchPaperMessage").classList.contains("warn")) paperMessage("");
       }
-      state.researchSelectedPaper = [...paperSelect.selectedOptions].map((option) => option.value).filter(Boolean);
-      $("researchSelectionCount").textContent = t("researchSelectedCount").replace("{count}", String(state.researchSelectedPaper.length));
+      updateSelection();
     };
-    $("researchSelectionCount").textContent = t(state.researchSelectedPaper.length ? "researchSelectedCount" : "researchSelectedZero").replace("{count}", String(state.researchSelectedPaper.length));
+    updateSelection();
     $("researchBacktestButton").onclick = async () => {
       if (state.researchBusy) return;
       const [id, version] = String(backtestSelect.value || "").split("\u0000");
@@ -1459,42 +1542,43 @@
       const sampleSize = Number($("researchSampleSize").value);
       const from = $("researchFrom").value;
       const to = $("researchTo").value;
-      if (!id || !version) return researchMessage(t("researchSelectSetup"), true);
-      if (!Number.isFinite(startingBalance) || startingBalance <= 0) return researchMessage(t("researchInvalidBalance"), true);
-      if (!Number.isInteger(sampleSize) || sampleSize < 1 || sampleSize > 5000) return researchMessage(t("researchInvalidSample"), true);
-      if (from && to && from > to) return researchMessage(t("researchInvalidDates"), true);
-      if (typeof window.vespera?.runBacktest !== "function") return researchMessage(t("researchUnavailable"), true);
-      const selectedSetup = state.researchSetups.find((setup) => String(setup.id) === id);
-      const selectedVersion = selectedSetup?.versions?.find((item) => String(item.version) === version);
-      const intervalMs = ({ "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "6h": 21_600_000, "8h": 28_800_000, "12h": 43_200_000, "1d": 86_400_000 })[selectedVersion?.settings?.timeframe] || 1;
+      if (!id || !version) return backtestMessage(t("researchSelectSetup"), true);
+      if (!Number.isFinite(startingBalance) || startingBalance <= 0) return backtestMessage(t("researchInvalidBalance"), true);
+      if (!Number.isInteger(sampleSize) || sampleSize < 1 || sampleSize > 5000) return backtestMessage(t("researchInvalidSample"), true);
+      if (from && to && from > to) return backtestMessage(t("researchInvalidDates"), true);
+      if (typeof window.vespera?.runBacktest !== "function") return backtestMessage(t("researchUnavailable"), true);
       state.researchBusy = "backtest"; actionButton("researchBacktestButton", true); actionButton("researchPaperButton", true);
+      backtestMessage(t("researchBacktestWorking"));
       try {
         const result = await window.vespera.runBacktest({
           id, version: Number(version), startingBalance, sampleSize,
           fromTs: from ? Date.parse(`${from}T00:00:00.000Z`) : undefined,
-          toTs: to ? Date.parse(`${to}T00:00:00.000Z`) + 86_400_000 - intervalMs : undefined,
+          toTs: to ? Date.parse(`${to}T00:00:00.000Z`) + 86_400_000 : undefined,
         });
-        if (!result || result.ok === false) throw new Error(result?.message || result?.reason || t("researchFailed"));
-        researchMessage(t("researchBacktestStarted"));
+        if (!result || result.ok === false) throw result || new Error(t("researchFailed"));
+        if (!isCurrent()) return;
+        backtestMessage(t(["complete", "completed"].includes(result.run?.status) ? "researchBacktestComplete" : "researchBacktestStarted"));
         await refreshResearchStatus();
-      } catch (error) { researchMessage(error.message || t("researchFailed"), true); }
+      } catch (error) { if (isCurrent()) backtestMessage(researchError(error), true); }
       finally { state.researchBusy = ""; actionButton("researchBacktestButton", false); actionButton("researchPaperButton", false); }
     };
     $("researchPaperButton").onclick = async () => {
       if (state.researchBusy) return;
-      const selected = [...paperSelect.selectedOptions].map((option) => option.value).filter(Boolean).slice(0, 10);
+      const selected = selectedPaper();
       const startingBalance = Number($("researchStartingBalance").value);
-      if (!selected.length) return researchMessage(t("researchSelectSetup"), true);
-      if (!Number.isFinite(startingBalance) || startingBalance <= 0) return researchMessage(t("researchInvalidBalance"), true);
-      if (typeof window.vespera?.startPaperRuns !== "function") return researchMessage(t("researchUnavailable"), true);
+      if (!selected.length) return paperMessage(t("researchSelectSetup"), true);
+      if (!Number.isFinite(startingBalance) || startingBalance <= 0) return paperMessage(t("researchInvalidBalance"), true);
+      if (typeof window.vespera?.startPaperRuns !== "function") return paperMessage(t("researchUnavailable"), true);
       const setups = selected.map((value) => { const [id, version] = value.split("\u0000"); return { id, version: Number(version) }; });
       state.researchBusy = "paper"; actionButton("researchPaperButton", true); actionButton("researchBacktestButton", true);
+      paperMessage(t("researchPaperWorking"));
       try {
         const result = await window.vespera.startPaperRuns({ setups, startingBalance });
-        if (!result || result.ok === false) throw new Error(result?.message || result?.reason || t("researchFailed"));
-        researchMessage(t("researchPaperStarted"));
+        if (!result || result.ok === false) throw result || new Error(t("researchFailed"));
+        if (!isCurrent()) return;
+        paperMessage(t("researchPaperStarted"));
         await refreshResearchStatus();
-      } catch (error) { researchMessage(error.message || t("researchFailed"), true); }
+      } catch (error) { if (isCurrent()) paperMessage(researchError(error), true); }
       finally { state.researchBusy = ""; actionButton("researchPaperButton", false); actionButton("researchBacktestButton", false); }
     };
     $("researchPeriod").value = state.researchPeriod;
@@ -1507,15 +1591,30 @@
       actionButton("researchExportButton", true);
       try {
         const result = await window.vespera.exportResearch({ period: state.researchPeriod });
-        if (!result || result.ok === false) throw new Error(result?.message || result?.reason || t("researchFailed"));
+        if (result?.reason === "cancelled") return researchMessage(t("researchExportCancelled"));
+        if (!result || result.ok === false) throw result || new Error(t("researchFailed"));
         researchMessage(result.count === 0 ? t("researchExportEmpty") : t("researchExported"));
-      } catch (error) { researchMessage(error.message || t("researchFailed"), true); }
+      } catch (error) { researchMessage(researchError(error), true); }
       finally { actionButton("researchExportButton", false); }
     };
     await refreshResearchStatus();
     await refreshResearchReport(state.researchPeriod);
     if (requestId === state.researchRequestId && body.dataset.panelKind === "research") {
-      state.researchTimer = setInterval(refreshResearchStatus, 2000);
+      // Periodic reports depend on settled trades as well as the UTC reporting window.
+      const reportKey = () => JSON.stringify([
+        new Date().toISOString().slice(0, 10),
+        state.researchRuns.map((run) => [run.id, researchMetric(run, "trades")]),
+      ]);
+      let lastReportKey = reportKey();
+      state.researchTimer = setInterval(async () => {
+        await refreshResearchStatus();
+        if (requestId !== state.researchRequestId || body.dataset.panelKind !== "research") return;
+        const nextReportKey = reportKey();
+        if (nextReportKey !== lastReportKey) {
+          lastReportKey = nextReportKey;
+          await refreshResearchReport(state.researchPeriod, { background: true });
+        }
+      }, 2000);
     }
   }
 
@@ -1606,7 +1705,7 @@
     const blocked = executionUnavailable();
     if (typeof document !== "undefined") {
       document.querySelectorAll("#panelBody input, #panelBody textarea, #panelBody select, #panelBody button, #panelFoot button").forEach((el) => {
-        if (el.closest("#executionSection") || el.matches("[data-settings-tab]")) return;
+        if (el.closest("#executionSection") || el.matches("[data-settings-tab], #settingsDone")) return;
         if (blocked) {
           if (el.dataset.executionDisabled == null) el.dataset.executionDisabled = String(el.disabled);
           el.disabled = true;
@@ -1701,6 +1800,16 @@
     meta.textContent = details.join(" · ");
   }
 
+  function setupDraftChanged() {
+    const editor = $("setupEditor");
+    return Boolean(editor && !editor.hidden && [...editor.querySelectorAll("input, select")]
+      .some((field) => field.value !== field.dataset.initialValue));
+  }
+
+  function confirmCloseSetupEditor() {
+    return !state.setupBusy && (!setupDraftChanged() || window.confirm(t("discardPanelChanges")));
+  }
+
   function closeSetupEditor() {
     state.setupDraft = null;
     const editor = $("setupEditor");
@@ -1772,6 +1881,7 @@
         input.value = String(draft[field.key] ?? (limits ? limits.default : ""));
       }
       input.dataset.setupField = field.key;
+      input.dataset.initialValue = input.value;
       const sync = () => {
         draft[field.key] = field.kind === "number" ? Number(input.value) : input.value;
       };
@@ -1781,6 +1891,7 @@
       host.appendChild(wrap);
     });
     state.setupDraft = draft;
+    setSetupStatus("");
     $("setupEditor").hidden = false;
     $("setupEditButton").classList.add("on");
     host.querySelector("input, select")?.focus();
@@ -1791,34 +1902,50 @@
     if (!selected || !state.setupDraft) return;
     const nameInput = $("setupNameInput");
     const name = String(nameInput?.value || selected.version.name || selected.setup.name || "").trim();
+    if (state.setupBusy) return;
+    const invalid = [...$("setupEditorFields").querySelectorAll("input")].find((field) => !field.value || !field.validity.valid);
+    if (invalid) {
+      setSetupStatus(t("setupEditInvalid"), true);
+      invalid.focus();
+      return;
+    }
     state.setupBusy = true;
-    setSetupStatus("");
+    bodySetupControlsDisabled(true);
+    const save = $("setupEditSave");
+    const cancel = $("setupEditCancel");
+    const requestId = state.setupRequestId;
+    const isCurrent = () => save.isConnected && state.panelKind === "settings" && state.setupRequestId === requestId;
+    save.disabled = cancel.disabled = true;
+    setSetupStatus(t("setupVersionSaving"));
     try {
       // activate: false — a draft is a saved variant, not a switch of the live setup.
       const result = await window.vespera.saveSetup({
         id: selected.setup.id,
         name,
-        settings: state.setupDraft,
+        settings: { ...state.setupDraft, ...window.VesperaSettings.normalizeSettings(state.setupDraft, {}, { strict: true }) },
         activate: false,
       });
       if (!result || result.ok === false) throw { code: result?.reason || "setup_save_failed", message: result?.message };
       const saved = result.setup;
-      state.setupBusy = false;
+      if (!isCurrent()) return;
       closeSetupEditor();
-      const library = await window.vespera.listSetups();
+      setSetupStatus(t("setupVersionSaved").replace("{version}", String(saved.version)).replace("{name}", saved.name), false, true);
+      $("setupStatusMessage").scrollIntoView({ block: "nearest" });
+      const library = await window.vespera.listSetups().catch(() => null);
+      if (!isCurrent()) return;
       if (library && library.ok !== false) state.setupLibrary = library;
       if (saved) {
         state.selectedSetupId = String(saved.id);
         state.selectedSetupVersionId = String(saved.version);
       }
       renderSetupLibrary();
-      setSetupStatus(t("setupEditSaved").replace("{version}", String(saved?.version ?? "")));
     } catch (error) {
-      const code = error?.code || error?.reason;
-      setSetupStatus(code === "invalid_settings" ? t("setupEditInvalid") : setupReasonText(code, "setupSaveFailed"), true);
+      const code = error?.code || error?.reason || error?.message?.match(/\binvalid_setup(?:_[a-zA-Z]+)?\b/)?.[0];
+      if (isCurrent()) setSetupStatus((code === "invalid_settings" || code?.startsWith("invalid_setup")) ? t("setupEditInvalid") : setupReasonText(code, "setupFailed"), true);
     } finally {
       state.setupBusy = false;
-      updateSetupSafety();
+      save.disabled = cancel.disabled = false;
+      bodySetupControlsDisabled(false);
     }
   }
 
@@ -1896,15 +2023,17 @@
     updateSetupSafety();
   }
 
-  function setSetupStatus(message, isError = false) {
-    const status = $("setupStatusMessage");
-    if (!status) return;
-    status.textContent = message;
-    status.classList.toggle("warn", isError);
-    status.hidden = !message;
+  function setSetupStatus(message, isError = false, saved = false) {
+    for (const status of [$("setupStatusMessage"), $("setupEditorStatus")]) {
+      if (!status) continue;
+      status.textContent = message;
+      status.classList.toggle("warn", isError);
+      status.classList.toggle("save-confirmed", saved);
+      status.hidden = !message;
+    }
   }
 
-  async function refreshSetupLibrary() {
+  async function refreshSetupLibrary({ keepStatus = false } = {}) {
     if (!$("settingsSetupCard") || $("panel").hidden) return;
     const requestId = ++state.setupRequestId;
     const isCurrent = () => requestId === state.setupRequestId && !$("panel").hidden && $("settingsGroup-strategy")?.hidden === false;
@@ -1915,7 +2044,7 @@
       loading.textContent = t("setupLoading");
       select.appendChild(loading);
     }
-    setSetupStatus("");
+    if (!keepStatus) setSetupStatus("");
     try {
       if (typeof window.vespera?.listSetups !== "function") throw { code: "api_unavailable" };
       const result = await window.vespera.listSetups();
@@ -1939,8 +2068,8 @@
 
   async function runSetupAction(action) {
     if (state.setupBusy) return;
-    const requestId = state.setupRequestId;
-    const panelIsCurrent = () => requestId === state.setupRequestId && !$("panel").hidden && Boolean($("settingsSetupCard"));
+    const card = $("settingsSetupCard");
+    const panelIsCurrent = () => state.panelKind === "settings" && card?.isConnected;
     const selected = setupSelectedVersion();
     const name = $("setupNameInput")?.value.trim() || "";
     if (["save", "new", "copy", "rename"].includes(action) && !name) {
@@ -1965,7 +2094,7 @@
     }
 
     state.setupBusy = true;
-    setSetupStatus("");
+    setSetupStatus(["save", "new"].includes(action) ? t("setupVersionSaving") : "");
     bodySetupControlsDisabled(true);
     const strategyControls = ["save", "new"].includes(action)
       ? [...document.querySelectorAll("#settingsGroup-strategy input, #settingsGroup-strategy textarea, #settingsGroup-strategy select, #settingsGroup-strategy button")]
@@ -2019,6 +2148,7 @@
         else if (action === "copy") setSetupStatus(t("setupCopied"));
         else if (action === "rename") setSetupStatus(t("setupRenamed"));
         else if (action === "delete") setSetupStatus(t("setupDeleted"));
+        else if (preferredVersion) setSetupStatus(t("setupVersionSaved").replace("{version}", String(preferredVersion)).replace("{name}", returnedSetup.name || name), false, true);
         else setSetupStatus(t("setupDone"));
       }
 
@@ -2032,7 +2162,8 @@
         }
         if (action === "save") preferredId = preferredId || selected?.setup.id;
         if (action === "apply") preferredId = selected.setup.id;
-        await refreshSetupLibrary();
+        await refreshSetupLibrary({ keepStatus: true });
+        if (!panelIsCurrent()) return;
         if (["save", "new"].includes(action) && preferredId) {
           const setup = state.setupLibrary?.setups?.find((item) => String(item.id) === String(preferredId));
           state.selectedSetupId = setup ? String(setup.id) : state.selectedSetupId;
@@ -2136,6 +2267,7 @@
   }
 
   function openSheet(show) {
+    if (show && state.panelKind && !closePanel()) return;
     $("sheet").hidden = !show;
     $("backdrop").hidden = !show;
   }
@@ -2231,13 +2363,35 @@
     updateSettingsLockUi(state.snapshot);
   }
 
+  function highlightPanel(kind) {
+    document.querySelectorAll(".rail-item").forEach((button) => {
+      button.classList.toggle("on", button.dataset.panel === kind);
+    });
+  }
+
   function openPanel(kind) {
+    if (state.panelKind && state.panelKind !== kind) {
+      if (!confirmPanelDismissal()) return false;
+      state.telegramDraftDirty = false;
+    }
+    if (!state.panelKind) {
+      const focus = document.activeElement;
+      state.panelTrigger = focus?.closest("#sheet") ? $("btnMenu") : focus;
+    }
+    highlightPanel(kind);
+    $("sheet").hidden = true;
+    state.aiRequestId += 1;
+    state.researchRequestId += 1;
+    state.researchReportRequestId += 1;
     state.setupRequestId += 1;
     const body = $("panelBody");
     body.dataset.panelKind = kind;
+    delete body.dataset.groupSaveError;
     const title = $("panelTitle");
     const foot = $("panelFoot");
     $("panel").hidden = false;
+    body.scrollTop = 0;
+    if (!$("panel").contains(document.activeElement)) $("panelClose").focus({ preventScroll: true });
     $("panel").classList.toggle("research-panel", kind === "research");
     $("panel").classList.toggle("ai-panel", kind === "ai");
     state.panelKind = kind;
@@ -2299,6 +2453,10 @@
           <div id="aiRecommendations"><p class="hint">${t("aiNoRecommendations")}</p></div>
         </section>
       `;
+      $("aiOpenResearch").onclick = () => {
+        if (openPanel("research") === false) return;
+        $("panelClose").focus({ preventScroll: true });
+      };
       initializeAiPanel();
       return;
     }
@@ -2308,22 +2466,26 @@
       body.innerHTML = `
         <div class="research-warning" role="note"><strong>${t("researchApproxTitle")}</strong><span>${t("researchApproxHint")}</span></div>
         <p class="hint research-notify">${t("researchNotifications")}</p>
+        <div class="research-card"><div class="field research-paper-balance"><label for="researchStartingBalance">${t("researchStartingBalance")}</label><input id="researchStartingBalance" aria-describedby="researchBalanceHint" type="number" min="0.01" step="0.01" value="1000" /><span class="hint" id="researchBalanceHint">${t("researchSharedBalanceHint")}</span></div></div>
         <section class="research-card">
           <h3>${t("researchBacktestTitle")}</h3>
-          <div class="field"><label for="researchBacktestSetup">${t("researchBacktestSetup")}</label><select id="researchBacktestSetup" size="4"></select></div>
+          <p class="hint">${t("researchBacktestHint")}</p>
+          <div class="field"><label for="researchBacktestSetup">${t("researchBacktestSetup")}</label><select id="researchBacktestSetup"></select></div>
           <div class="research-grid">
-            <div class="field"><label for="researchStartingBalance">${t("researchStartingBalance")}</label><input id="researchStartingBalance" type="number" min="0.01" step="0.01" value="1000" /></div>
             <div class="field"><label for="researchSampleSize">${t("researchSampleSize")}</label><input id="researchSampleSize" type="number" min="1" max="5000" step="1" value="5000" /></div>
             <div class="field"><label for="researchFrom">${t("researchFrom")}</label><input id="researchFrom" type="date" /></div>
             <div class="field"><label for="researchTo">${t("researchTo")}</label><input id="researchTo" type="date" /></div>
           </div>
+          <p class="hint">${t("researchSampleHint")}</p>
           <button class="ok" id="researchBacktestButton" type="button">${t("researchBacktest")}</button>
+          <p id="researchBacktestMessage" class="hint research-action-message" role="status" aria-live="polite"></p>
         </section>
         <section class="research-card">
           <h3>${t("researchPaperTitle")}</h3>
           <p class="hint">${t("researchPaperHint")}</p>
-          <div class="field"><label for="researchPaperSetups">${t("researchPaperSetups")}</label><select id="researchPaperSetups" multiple size="6"></select><span class="hint" id="researchSelectionCount">${t("researchSelectedZero")}</span></div>
+          <div class="field"><span id="researchPaperSetupsLabel">${t("researchPaperSetups")}</span><div class="research-version-list" id="researchPaperSetups" role="group" aria-labelledby="researchPaperSetupsLabel" aria-describedby="researchSelectionCount"></div><span class="hint" role="status" id="researchSelectionCount">${t("researchSelectedZero")}</span></div>
           <button class="ok" id="researchPaperButton" type="button">${t("researchStartPaper")}</button>
+          <p id="researchPaperMessage" class="hint research-action-message" role="status" aria-live="polite"></p>
         </section>
         <div id="researchStatusMessage" class="hint" role="status" aria-live="polite"></div>
         <section class="research-card">
@@ -2827,7 +2989,9 @@
           )
         );
         paintChains();
-      })();
+      })().catch(() => {
+        if (alive()) $("depBody").innerHTML = `<p class="hint warn">${t("depFail")}</p><p class="hint">${t("depProxyHint")}</p>`;
+      });
       $("depRefresh").onclick = () => paintTx();
       // deposits take minutes; poll while the panel stays open
       state.depositTimer = setInterval(paintTx, 15000);
@@ -2971,8 +3135,9 @@
         </div>
         </section>
         <section class="settings-group" id="settingsGroup-strategy" data-settings-group="strategy" role="tabpanel" aria-labelledby="settingsTab-strategy">
-        <section class="settings-setup-card" id="settingsSetupCard" aria-labelledby="setupsTitle">
-          <div class="settings-setup-heading"><div><strong id="setupsTitle">${t("setupsTitle")}</strong><p class="hint">${t("setupsHint")}</p></div><span class="settings-setup-active" id="setupActiveLabel"></span></div>
+        <details class="settings-setup-card" id="settingsSetupCard" aria-labelledby="setupsTitle">
+          <summary class="settings-setup-summary"><strong id="setupsTitle">${t("setupsTitle")}</strong><span class="settings-setup-active" id="setupActiveLabel"></span></summary>
+          <p class="hint">${t("setupsHint")}</p>
           <div class="field"><label for="setupVersionSelect">${t("setupSelect")}</label><select id="setupVersionSelect" data-setup-control><option value="">${t("setupLoading")}</option></select></div>
           <div class="field"><label for="setupNameInput">${t("setupName")}</label><input id="setupNameInput" type="text" maxlength="80" placeholder="${t("setupNamePlaceholder")}" autocomplete="off" data-setup-control /></div>
           <div class="settings-setup-meta" id="setupTimeframeMeta"></div>
@@ -2982,22 +3147,28 @@
             <button type="button" class="ghost" id="setupSaveButton" data-setup-action="save">${t("setupSave")}</button>
             <button type="button" class="ghost" id="setupSaveNewButton" data-setup-action="new">${t("setupSaveNew")}</button>
             <button type="button" class="ghost" id="setupApplyButton" data-setup-action="apply">${t("setupApply")}</button>
-            <button type="button" class="ghost" id="setupCopyButton" data-setup-action="copy">${t("setupCopy")}</button>
-            <button type="button" class="ghost" id="setupImportButton" data-setup-action="import">${t("setupImport")}</button>
-            <button type="button" class="ghost" id="setupExportButton" data-setup-action="export">${t("setupExport")}</button>
             <button type="button" class="ghost" id="setupEditButton" data-setup-action="edit">${t("setupEdit")}</button>
-            <button type="button" class="ghost" id="setupRenameButton" data-setup-action="rename">${t("setupRename")}</button>
-            <button type="button" class="ghost danger" id="setupDeleteButton" data-setup-action="delete">${t("setupDelete")}</button>
           </div>
+          <details class="settings-setup-more">
+            <summary>${t("setupMore")}</summary>
+            <div class="settings-button-row settings-setup-actions">
+              <button type="button" class="ghost" id="setupCopyButton" data-setup-action="copy">${t("setupCopy")}</button>
+              <button type="button" class="ghost" id="setupImportButton" data-setup-action="import">${t("setupImport")}</button>
+              <button type="button" class="ghost" id="setupExportButton" data-setup-action="export">${t("setupExport")}</button>
+              <button type="button" class="ghost" id="setupRenameButton" data-setup-action="rename">${t("setupRename")}</button>
+              <button type="button" class="ghost danger" id="setupDeleteButton" data-setup-action="delete">${t("setupDelete")}</button>
+            </div>
+          </details>
           <div class="settings-setup-editor" id="setupEditor" hidden>
             <div class="settings-setup-heading"><div><strong id="setupEditorTitle">${t("setupEditTitle")}</strong><p class="hint">${t("setupEditHint")}</p></div></div>
             <div class="settings-setup-editor-grid" id="setupEditorFields"></div>
+            <p class="hint settings-setup-message" id="setupEditorStatus" role="status" hidden></p>
             <div class="settings-button-row">
               <button type="button" class="ghost" id="setupEditSave">${t("setupEditSave")}</button>
               <button type="button" class="ghost" id="setupEditCancel">${t("setupEditCancel")}</button>
             </div>
           </div>
-        </section>
+        </details>
         <div class="field">
           <span class="field-label">${t("minOpening")}${helpBtn("minOpeningHint")}</span>
           <div class="range-row">
@@ -3091,6 +3262,7 @@
         </div>
       `;
       const selectSettingsGroup = (group) => {
+        if (state.setupBusy) return;
         body.querySelectorAll("[data-settings-tab]").forEach((tab) => {
           const selected = tab.dataset.settingsTab === group;
           tab.classList.toggle("on", selected);
@@ -3116,6 +3288,10 @@
         };
       });
       $("setupVersionSelect").onchange = (event) => {
+        if (!confirmCloseSetupEditor()) {
+          event.target.value = `${state.selectedSetupId}\u0000${state.selectedSetupVersionId}`;
+          return;
+        }
         const [setupId, versionId] = String(event.target.value).split("\u0000");
         state.selectedSetupId = setupId || "";
         state.selectedSetupVersionId = versionId || "";
@@ -3129,8 +3305,13 @@
       $("setupImportButton").onclick = () => runSetupAction("import");
       $("setupExportButton").onclick = () => runSetupAction("export");
       $("setupRenameButton").onclick = () => runSetupAction("rename");
-      $("setupEditButton").onclick = () => ($("setupEditor").hidden ? openSetupEditor() : closeSetupEditor());
-      $("setupEditCancel").onclick = () => closeSetupEditor();
+      const dismissSetupEditor = () => {
+        if (!confirmCloseSetupEditor()) return;
+        closeSetupEditor();
+        $("setupEditButton").focus({ preventScroll: true });
+      };
+      $("setupEditButton").onclick = () => ($("setupEditor").hidden ? openSetupEditor() : dismissSetupEditor());
+      $("setupEditCancel").onclick = dismissSetupEditor;
       $("setupEditSave").onclick = () => saveSetupDraft();
       $("setupDeleteButton").onclick = () => runSetupAction("delete");
       refreshSetupLibrary();
@@ -3338,18 +3519,32 @@
           <button type="button" class="ok" id="saveSet">${t("settingsSaveGroup")}</button>
           <button type="button" class="ghost" id="newSeries" hidden>${t("newSeries")}</button>
           <button type="button" class="ghost" id="resetPaper">${t("resetPaper")}</button>
+          <button type="button" class="ghost" id="settingsDone">${t("close")}</button>
+          <span class="hint settings-save-status" id="groupSaveStatus" role="status" aria-live="polite"></span>
           <span class="hint warn" id="resetOut" role="status" hidden></span>
         `;
       }
+      const groupFeedback = new Map();
+      const paintGroupFeedback = (group) => {
+        const feedback = $("groupSaveStatus");
+        const current = groupFeedback.get(group);
+        if (!feedback) return;
+        feedback.textContent = current?.message || "";
+        feedback.classList.toggle("warn", Boolean(current?.error));
+        feedback.classList.toggle("save-confirmed", Boolean(current?.saved));
+      };
       state.paintSettingsSaveButton = (group = body.querySelector("[data-settings-tab].on")?.dataset.settingsTab || "strategy") => {
         const button = $("saveSet");
         if (!button) return;
         button.hidden = group === "polymarket" || group === "telegram";
         button.textContent = t("settingsSaveGroup");
+        button.disabled = state.savingPanel;
+        paintGroupFeedback(group);
         $("resetPaper").hidden = group !== "stakes";
         $("newSeries").hidden = group !== "stakes" || !canStartNewSeries(state.snapshot);
-        if (foot) foot.hidden = [...foot.querySelectorAll("button")].every((item) => item.hidden);
+        if (foot) foot.hidden = false;
       };
+      $("settingsDone").onclick = () => closePanel();
       state.paintSettingsSaveButton();
       updateSettingsLockUi(state.snapshot);
       const paintPlan = (snap) => {
@@ -3553,7 +3748,7 @@
         }
       };
       const saveNow = async () => {
-        if (state.savingPanel) return;
+        if (state.savingPanel || state.setupBusy) return;
         const group = body.querySelector("[data-settings-tab].on")?.dataset.settingsTab || "strategy";
         const sizingMode = $("sizingSeg")?.querySelector("button.on")?.dataset.sizing || s.sizingMode || "double";
         const patchByGroup = {
@@ -3588,35 +3783,43 @@
           },
         };
         const groupPatch = patchByGroup[group];
+        const submit = $("saveSet");
+        const showSaveFeedback = (message, error = false, saved = false) => {
+          groupFeedback.set(group, { message, error, saved });
+          if (!submit.isConnected) return;
+          body.dataset.groupSaveError = String([...groupFeedback.values()].some((item) => item.error));
+          const activeGroup = body.querySelector("[data-settings-tab].on")?.dataset.settingsTab;
+          if (group === activeGroup) paintGroupFeedback(group);
+        };
+        clearSettingError();
         if (!groupPatch) {
           settingError(t("settingsSectionOwnSave"));
           return;
         }
         try {
-          if (!window.vespera) return;
           state.savingPanel = true;
+          submit.disabled = true;
+          showSaveFeedback(t("settingsGroupSaving"));
           await state.settingsSaveQueue.catch(() => {});
-          const normalized = window.VesperaSettings.normalizeSettings(groupPatch, state.snapshot?.settings || s, { strict: true });
+          // Cancel just the queued keys covered by the explicit save. Other groups
+        // still keep their autosave, and an older timer cannot overwrite this save.
+        for (const key of Object.keys(groupPatch)) delete state.queuedSettingsPatch[key];
+        const normalized = window.VesperaSettings.normalizeSettings(groupPatch, state.snapshot?.settings || s, { strict: true });
           const snap = await saveSettingsSerial(normalized);
           if (!snap || !snap.settings) throw new Error(t("settingsSaveFailed"));
           state.snapshot = snap;
           renderSnap(snap);
           hideTip();
+          showSaveFeedback(t("settingsGroupSaved").replace("{group}", $(`settingsTab-${group}`)?.textContent || group), false, true);
         } catch (err) {
-          settingError(localizedSettingsError(err), err && err.field);
+          const message = localizedSettingsError(err);
+          showSaveFeedback(message, true);
+          if (submit.isConnected) settingError(message, err && err.field);
         } finally {
           state.savingPanel = false;
+          if ($("saveSet")) $("saveSet").disabled = false;
         }
       };
-      if (foot) {
-        foot.onclick = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const hit = e.target.closest("button");
-          if (!hit) return;
-          if (hit.id === "saveSet") saveNow();
-        };
-      }
       $("resetPaper").onclick = async (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -3851,17 +4054,24 @@
     if (navigator.userAgent.includes("Mac")) document.body.classList.add("mac");
 
     $("btnMenu").onclick = () => openSheet(true);
-    $("sheetClose").onclick = () => openSheet(false);
-    $("backdrop").onclick = (e) => {
-      openSheet(false);
-      closePanel();
-      // The backdrop covers the header while a panel is open; pass a click on a
-      // header button (Start/Stop, Paper/Auto) through instead of swallowing it.
-      const under = document.elementFromPoint(e.clientX, e.clientY);
-      const hit = under && under.closest && under.closest(".chrome button");
-      if (hit) hit.click();
+    $("sheetClose").onclick = () => { openSheet(false); $("btnMenu").focus(); };
+    $("backdrop").onclick = () => {
+      if (state.panelKind) closePanel();
+      else { openSheet(false); $("btnMenu").focus(); }
     };
     $("panelClose").onclick = () => closePanel();
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (state.openMenu) {
+        closeMenus();
+        event.preventDefault();
+        return;
+      }
+      if (state.panelKind) closePanel();
+      else if (!$("sheet").hidden) { openSheet(false); $("btnMenu").focus(); }
+      else return;
+      event.preventDefault();
+    });
     document.querySelectorAll("[data-open]").forEach((btn) => {
       btn.onclick = () => {
         openSheet(false);
@@ -3870,8 +4080,6 @@
     });
     document.querySelectorAll(".rail-item").forEach((btn) => {
       btn.onclick = () => {
-        document.querySelectorAll(".rail-item").forEach((b) => b.classList.remove("on"));
-        btn.classList.add("on");
         if (btn.dataset.panel === "chart") {
           closePanel();
         } else {
@@ -3921,7 +4129,7 @@
     };
     $("btnMin").onclick = () => window.vespera?.minimize();
     $("btnMax").onclick = () => window.vespera?.maximize();
-    $("btnClose").onclick = () => window.vespera?.close();
+    $("btnClose").onclick = () => { if (confirmPanelDismissal()) window.vespera?.close(); };
     const goLive = (e) => {
       if (e) {
         e.preventDefault();

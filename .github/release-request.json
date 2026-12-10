@@ -1,6 +1,6 @@
 {
-  "version": "0.31.6",
-  "reason": "Exchange V3 signing and ladder reliability fixes",
-  "baselineCommit": "ba4c9bd289419f374f2d7bbeec21510fd154cd97",
+  "version": "0.31.7",
+  "reason": "Desktop ergonomics, AI recovery and research accuracy",
+  "baselineCommit": "7d501c8a61a27474027958eb0594420e7d392c83",
   "attempt": 1
 }

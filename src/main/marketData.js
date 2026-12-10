@@ -1,7 +1,7 @@
 "use strict";
 
 const https = require("https");
-const { INTERVAL_MS, HISTORY_BARS } = require("./markets");
+const { INTERVAL_MS, HISTORY_BARS, RESEARCH_HISTORY_BARS } = require("./markets");
 
 let WebSocketImpl = null;
 try {
@@ -193,7 +193,7 @@ class MarketData {
     order.push(...other);
     for (const host of order) {
       let url = `${host}/api/v3/klines?symbol=${symbol}&interval=${timeframe}&limit=${cap}`;
-      if (endTime) url += `&endTime=${endTime}`;
+      if (endTime != null) url += `&endTime=${endTime}`;
       try {
         raw = await this.fetchJson(url);
         if (Array.isArray(raw)) {
@@ -208,14 +208,16 @@ class MarketData {
     throw lastErr || new Error("klines_failed");
   }
 
-  async loadHistory(limit = HISTORY_BARS, { emitHistory = true } = {}) {
-    const want = Math.min(HISTORY_BARS, Math.max(200, Number(limit) || HISTORY_BARS));
+  async loadHistory(limit = HISTORY_BARS, { emitHistory = true, beforeTs = null } = {}) {
+    const want = beforeTs == null
+      ? Math.min(HISTORY_BARS, Math.max(200, Number(limit) || HISTORY_BARS))
+      : Math.min(RESEARCH_HISTORY_BARS, Math.max(1, Math.trunc(Number(limit)) || HISTORY_BARS));
     const generation = this._lifecycleGeneration;
     const request = ++this._historyRequest;
     const symbol = this.symbol;
     const timeframe = this.timeframe;
     let pages = [];
-    let endTime = null;
+    let endTime = beforeTs == null ? null : beforeTs - 1;
     while (pages.length < want) {
       const remaining = want - pages.length;
       const raw = await this._fetchKlinesPage(remaining, endTime, symbol, timeframe);
@@ -239,6 +241,7 @@ class MarketData {
     unique.sort((a, b) => Number(a[0]) - Number(b[0]));
     const raw = unique.slice(-want);
     const history = new Map(parseKlines(raw).map((bar) => [bar.openTs, bar]));
+    if (beforeTs != null) return [...history.values()].filter((bar) => bar.closeTs < beforeTs && bar.closeTs < Date.now());
     for (const bar of this.bars) if (!history.has(bar.openTs)) history.set(bar.openTs, bar);
     for (const [openTs, bar] of this._wsClosedBars) history.set(openTs, bar);
     const interval = INTERVAL_MS[timeframe] || 900_000;

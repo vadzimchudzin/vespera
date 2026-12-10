@@ -19,6 +19,7 @@ const TIMEFRAMES = Object.keys(INTERVAL_MS);
 
 /** Closed candles kept for SMA200 + chart. Binance serves 1000 per call; we page. */
 const HISTORY_BARS = 2000;
+const RESEARCH_HISTORY_BARS = 5000;
 
 const FALLBACK_TICK = {
   BTCUSDT: 0.01,
@@ -151,6 +152,7 @@ module.exports = {
   SYMBOLS,
   TF_LABELS,
   HISTORY_BARS,
+  RESEARCH_HISTORY_BARS,
   FALLBACK_TICK,
   clampRefreshMs,
   symbolLabel,
