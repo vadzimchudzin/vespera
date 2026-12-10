@@ -76,15 +76,17 @@
       [ru ? "Чистый P&L запуска" : "Run net P&L", money(run?.pnl)],
       [ru ? "Время запуска (по часам)" : "Run wall-clock time", elapsed],
     ];
+    paperNote.dataset.result = entry.status === "win" || entry.status === "loss" ? entry.status : "neutral";
     const heading = document.createElement("strong");
     heading.textContent = `${entry.runId ? "Paper Lab" : "Paper MAIN"} · ${entry.side}`;
     const setup = document.createElement("div");
     setup.className = "paper-chart-setup";
     setup.textContent = title;
     const details = document.createElement("dl");
-    for (const [label, value] of labels) {
+    for (const [index, [label, value]] of labels.entries()) {
       const dt = document.createElement("dt"); dt.textContent = label;
       const dd = document.createElement("dd"); dd.textContent = value;
+      if (index === 2) dd.className = "paper-chart-result";
       details.append(dt, dd);
     }
     paperNote.replaceChildren(heading, setup, details);

@@ -1403,7 +1403,7 @@
       const ddValue = drawdown == null ? "—" : `${researchNumber(drawdown)}${stats.maxDrawdownPct === drawdown ? "%" : ""}`;
       const stop = run.mode === "paper" && (run.running || run.status === "running")
         ? `<button class="ghost research-stop" type="button" data-research-stop="${esc(run.id)}">${t("stop")}</button>` : "";
-      return `<tr>
+      return `<tr${["paper", "backtest"].includes(run.mode) ? ` class="research-run-${run.mode}"` : ""}>
         <td><strong>${esc(run.name || run.setup?.name || run.id || "—")}</strong><small>${["paper", "backtest"].includes(run.mode) ? `<span class="research-journal-mode ${run.mode}">${researchModeLabel(run.mode)}</span>` : researchModeLabel(run.mode)} · ${version} · ${status}</small>${approximate}<small>${t("researchBalance")}: ${researchUsd(run.balance)} · ${t("researchOpenBet")}: ${esc(openBet)}</small><small>${t("researchPeriodSample")}: ${esc(period)}</small><small>${t("researchDataset")}: ${hash}</small></td>
         <td class="${pnlClass}">${pnl == null ? "—" : researchUsd(pnl)}</td>
         <td>${ddValue}</td><td>${fees == null ? "—" : researchUsd(fees)}</td><td>${trades == null ? "—" : researchNumber(trades, 0)}</td><td>${winRate == null ? "—" : `${researchNumber(winRate * 100)}%`}</td><td>${stop}</td>

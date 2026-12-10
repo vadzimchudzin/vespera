@@ -424,14 +424,16 @@ button {
   height: 36px;
   flex: none;
   border-radius: 8px;
-  display: grid;
-  place-items: center;
+  position: relative;
   font-size: 0;
   -webkit-app-region: no-drag;
   padding: 0;
 }
 .win-btns button::before {
   content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
   width: 12px;
   height: 12px;
   border-radius: 99px;
@@ -2193,6 +2195,13 @@ details.adv[open] > summary {
   color: var(--muted);
   font-size: 11px;
   overflow-wrap: anywhere;
+}
+#researchRuns .research-run-paper { --run-tint: rgba(102, 151, 211, .095); --run-accent: #587eaa; }
+#researchRuns .research-run-backtest { --run-tint: rgba(157, 119, 200, .095); --run-accent: #8767ab; }
+#researchRuns :is(.research-run-paper, .research-run-backtest) > td { background-color: var(--run-tint); }
+#researchRuns :is(.research-run-paper, .research-run-backtest) > td:first-child {
+  box-shadow: inset 2px 0 var(--run-accent);
+  padding-left: 12px;
 }
 .research-table td:first-child strong {
   overflow-wrap: anywhere;

@@ -24,3 +24,8 @@
 .paper-chart-note dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0; }
 .paper-chart-note dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .paper-chart-leader { height: 1px; background: #4b9eff; transform-origin: left center; }
+
+.paper-chart-note[data-result="win"] .paper-chart-result { color: #7cff9a; }
+.paper-chart-note[data-result="loss"] .paper-chart-result { color: #ff8b8b; }
+:root[data-theme="glass-light"] .paper-chart-note[data-result="win"] .paper-chart-result { color: #12642f; }
+:root[data-theme="glass-light"] .paper-chart-note[data-result="loss"] .paper-chart-result { color: #a31f32; }
