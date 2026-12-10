@@ -999,17 +999,19 @@
       const patch = recommendation.patch == null ? "—" : typeof recommendation.patch === "string"
         ? recommendation.patch : JSON.stringify(recommendation.patch, null, 2);
       aiAppendField(card, t("aiPatch"), String(patch).slice(0, 12000), true);
-      if (recommendation.error) aiAppendField(card, t("aiStatus"), String(recommendation.error));
+      if (recommendation.error) aiAppendField(card, t("aiStatus"), aiActionMessage({ reason: recommendation.error }));
       const actions = document.createElement("div");
       actions.className = "ai-actions";
-      const create = document.createElement("button");
-      create.className = "ghost";
-      create.type = "button";
-      create.textContent = t("aiCreateCandidate");
-      create.dataset.aiUnavailable = String(Boolean(recommendation.candidateSetup) || !recommendation.patch);
-      create.disabled = state.aiBusy || create.dataset.aiUnavailable === "true" || Boolean(state.aiLocalStatus?.busy);
-      create.addEventListener("click", () => createAiCandidate(recommendation));
-      actions.appendChild(create);
+      if (recommendation.status === "proposed" && !recommendation.candidateSetup && recommendation.patch) {
+        const create = document.createElement("button");
+        create.className = "ghost";
+        create.type = "button";
+        create.textContent = t("aiCreateCandidate");
+        create.dataset.aiUnavailable = "false";
+        create.disabled = state.aiBusy || Boolean(state.aiLocalStatus?.busy);
+        create.addEventListener("click", () => createAiCandidate(recommendation));
+        actions.appendChild(create);
+      }
       if (recommendation.candidateSetup) {
         const backtest = document.createElement("button");
         backtest.className = "ok";
@@ -1091,6 +1093,22 @@
     if ($("aiLocalFields")) $("aiLocalFields").hidden = !local;
   }
 
+  function resetAiModelOptions() {
+    const select = $("aiModelSelect");
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = t("aiChooseModel");
+    select.replaceChildren(option);
+    return select;
+  }
+
+  function aiCatalogueSettingsChanged() {
+    const saved = state.aiLocalStatus?.config;
+    const provider = $("aiProvider").value;
+    if (provider !== saved?.provider) return true;
+    return provider === "local" && $("aiLocalUrl").value.trim().replace(/\/+$/, "") !== saved.localUrl;
+  }
+
   async function initializeAiPanel() {
     const body = $("panelBody");
     const requestId = ++state.aiRequestId;
@@ -1102,14 +1120,12 @@
       ["input", "change"].forEach((eventName) => control.addEventListener(eventName, () => state.aiDirtyFields.add(id)));
     });
     $("aiProvider").onchange = () => {
-      const modelSelect = $("aiModelSelect");
-      modelSelect.replaceChildren();
-      const option = document.createElement("option");
-      option.value = "";
-      option.textContent = t("aiChooseModel");
-      modelSelect.appendChild(option);
+      resetAiModelOptions();
       updateAiProviderFields();
     };
+    $("aiLocalUrl").addEventListener("input", () => {
+      if ($("aiProvider").value === "local") resetAiModelOptions();
+    });
     $("aiModelSelect").onchange = () => {
       if (!$("aiModelSelect").value) return;
       $("aiModel").value = $("aiModelSelect").value;
@@ -1163,6 +1179,7 @@
         timeoutMs: Math.round(timeoutSeconds * 1000),
         localUrl: $("aiLocalUrl").value.trim() || "http://127.0.0.1:11434",
       };
+      const catalogueChanged = aiCatalogueSettingsChanged();
       const key = $("aiApiKey").value;
       if (key) input.key = key;
       aiSetBusy(true);
@@ -1172,7 +1189,10 @@
         if (!result || result.ok === false) { aiSetMessage(aiActionMessage(result), true); return; }
         if (requestId !== state.aiRequestId) return;
         $("aiApiKey").value = "";
+        if (catalogueChanged) resetAiModelOptions();
         state.aiDirtyFields.clear();
+        if (result.config) hydrateAiField("aiLocalUrl", result.config.localUrl);
+        renderAiStatus(result);
         aiSetMessage(aiActionMessage(result, t("aiSettingsSaved")));
         await refreshAiStatus(requestId);
       } catch (error) { aiSetMessage(aiActionMessage(error), true); }
@@ -1180,7 +1200,7 @@
     };
     $("aiLoadModelsButton").onclick = async () => {
       if (state.aiBusy) return;
-      if ($("aiProvider").value !== state.aiLocalStatus?.config?.provider) {
+      if (aiCatalogueSettingsChanged()) {
         aiSetMessage(t("aiSaveBeforeModels"), true);
         return;
       }
@@ -1188,14 +1208,10 @@
       try {
         if (typeof window.vespera?.aiModels !== "function") throw new Error(t("aiUnavailable"));
         const result = await window.vespera.aiModels();
+        if (requestId !== state.aiRequestId || body.dataset.panelKind !== "ai") return;
+        const select = resetAiModelOptions();
         if (!result || result.ok === false) { aiSetMessage(aiActionMessage(result), true); return; }
-        const select = $("aiModelSelect");
         const currentModel = $("aiModel").value.trim();
-        select.replaceChildren();
-        const placeholder = document.createElement("option");
-        placeholder.value = "";
-        placeholder.textContent = t("aiChooseModel");
-        select.appendChild(placeholder);
         (result.models || []).forEach((model) => {
           const option = document.createElement("option");
           option.value = model.id || model.name || "";
@@ -1203,7 +1219,7 @@
           option.textContent = model.id && model.name && model.name !== model.id ? `${model.name} · ${model.id}` : option.value;
           select.appendChild(option);
         });
-        if (!result.models?.length) throw new Error(t("aiNoModels"));
+        if (!result.models?.length) { aiSetMessage(t("aiNoModels"), true); return; }
         select.value = [...select.options].some((option) => option.value === currentModel) ? currentModel : "";
         aiSetMessage("");
       } catch (error) { aiSetMessage(aiActionMessage(error), true); }
@@ -4061,7 +4077,22 @@
     };
     $("panelClose").onclick = () => closePanel();
     document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.defaultPrevented) return;
+      if (event.key === "Tab") {
+        const modal = state.panelKind ? $("panel") : !$("sheet").hidden ? $("sheet") : null;
+        if (!modal) return;
+        const controls = [...modal.querySelectorAll("button, input, select, textarea, a[href], summary, [tabindex]")]
+          .filter((el) => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length && getComputedStyle(el).visibility === "visible");
+        const first = controls[0];
+        const last = controls.at(-1);
+        const active = document.activeElement;
+        if (!first || !modal.contains(active) || (event.shiftKey ? active === first : active === last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first)?.focus();
+        }
+        return;
+      }
+      if (event.key !== "Escape") return;
       if (state.openMenu) {
         closeMenus();
         event.preventDefault();

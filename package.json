@@ -1,8 +1,8 @@
 {
   "name": "vespera",
   "productName": "Vespera",
-  "version": "0.31.7",
-  "description": "Vespera (VSP) — glass terminal for Polymarket MA200/MA20. Paper first.",
+  "version": "0.31.8",
+  "description": "Vespera (VSP) \u2014 glass terminal for Polymarket MA200/MA20. Paper first.",
   "author": "VadimChudin",
   "license": "UNLICENSED",
   "private": true,
@@ -23,7 +23,7 @@
   "build": {
     "appId": "trade.vespera.app",
     "productName": "Vespera",
-    "copyright": "Copyright © Vespera",
+    "copyright": "Copyright \u00a9 Vespera",
     "artifactName": "Vespera-${version}-${os}-${arch}.${ext}",
     "afterPack": "build/afterPack.js",
     "directories": {
