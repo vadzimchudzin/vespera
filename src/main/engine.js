@@ -17,6 +17,7 @@ const { outcomeOf } = require("./paperBroker");
 const { isSupportedSymbol, isSupportedMarket, getSupportedTimeframes, fitToPolymarket } = require("./brokers/polymarketMarkets");
 const { fastPeriodOf, slowPeriodOf, confirmCountOf, fullBodyOnSOf, maTypeOf } = require("./strategy");
 const { normalizeSettings, RISK_FIELDS } = require("../shared/settings");
+const { CRYPTO_TAKER_RATE, DEFAULT_EXPONENT } = require("./fees");
 const { DEFAULTS } = require("./settingsStore");
 const { settingsFromEngine, fingerprint } = require("./setupStore");
 
@@ -2518,12 +2519,14 @@ class Engine {
     const opened = entries.filter((e) => e && e.type === "order_live" && e.orderId);
     if (!opened.length) return null;
     const last = opened[opened.length - 1];
-    const closed = entries.some((e) => e && e.type === "order_closed" && e.orderId === last.orderId);
-    if (closed || this.journal.restoreEntries.some(row => row.type === "order_reconciled_unfilled" && row.orderId === last.orderId)) return null;
+    if (this._restingSettled(last)) return null;
     const probe = await this._probeResting(last.orderId);
     if (probe.ok && probe.matched > 0) {
       this.journal.write({ type: "order_recovered_fill", orderId: last.orderId, matched: probe.matched });
-      this._haltResting(`resting_order_recovered: ${last.orderId} matched ${probe.matched} shares while Vespera was not running; reconcile before trading`);
+      // Leave the order findable: without a pending intent no reconciliation could
+      // ever book it, and every later Start would stop on the same order again.
+      this._adoptRestingAsPending(last);
+      this._haltResting(`resting_order_recovered: ${last.orderId} matched ${probe.matched} shares while Vespera was not running; check the order before trading`);
       return last.orderId;
     }
     if (this._restingClosedUnfilled(probe)) {
@@ -2541,9 +2544,71 @@ class Engine {
       this.journal.write({ type: "order_closed", orderId: last.orderId, filled: false });
       this.emit("log", { level: "warn", message: `resting_recovered: withdrew ${last.orderId} left over from the previous run` });
     } else {
-      this._haltResting(`resting_order_recovered: ${last.orderId} has an unverified final fill (${final?.reason || cancelled.reason || final?.status || "unknown"})`);
+      const reason = final?.reason || cancelled.reason || final?.status || "unknown";
+      this._adoptRestingAsPending(last);
+      this._haltResting(`resting_order_recovered: ${last.orderId} has an unverified final fill (${reason}); check the order before trading`);
     }
     return last.orderId;
+  }
+
+  /**
+   * A resting order is finished once any outcome for it is durable: it was closed
+   * inline, its fill was booked, or its release was confirmed. Judging it by
+   * `order_closed` alone left every resolved fill looking unresolved — Start then
+   * stopped on `resting_order_recovered` forever, and no reconciliation could clear
+   * it because by then there was no pending order left to check.
+   */
+  _restingSettled(row) {
+    if (!row?.orderId) return false;
+    const same = (entry) => entry && (entry.orderId === row.orderId ||
+      (row.clientOrderId && entry.clientOrderId === row.clientOrderId));
+    const done = (entry) => same(entry) &&
+      ["order_closed", "order_sent", "settled", "order_reconciled_unfilled"].includes(entry.type);
+    // `order_closed` is a diagnostic row and lives only in the log tail, so both
+    // sources are consulted; the checkpoint carries the money-moving ones.
+    return (Array.isArray(this.journal.entries) && this.journal.entries.some(done)) ||
+      this.journal.restoreEntries.some(done);
+  }
+
+  /** Give a recovered resting order the durable intent reconciliation needs. */
+  _adoptRestingAsPending(row) {
+    if (this.journal.pendingOrder() || !row?.clientOrderId) return null;
+    if (!/^0x[a-f0-9]{64}$/i.test(row.orderId || "")) return null;
+    // Orders journaled before the fee schedule travelled with the order carry none.
+    // Check order needs a schedule to price a taker fill; without one the lock could
+    // never be cleared, so the documented crypto schedule is assumed and said out loud.
+    // A maker fill — what a resting order usually gets — pays no fee either way, and a
+    // taker leg whose rate differs is still refused rather than booked.
+    const assumed = !(Number(row.feeExponent) > 0);
+    const feeRate = assumed ? CRYPTO_TAKER_RATE : row.feeRate;
+    const feeExponent = assumed ? DEFAULT_EXPONENT : row.feeExponent;
+    const maker = this.settings.walletAddress || this.live.walletAddress || "";
+    // Without the wallet the venue's answer could not be matched to this order, so a
+    // lock built from it would never clear; the halt alone is the honest state then.
+    if (!maker) return null;
+    try {
+      this.journal.beginOrder({
+        mode: "auto", dryRun: false, clientOrderId: row.clientOrderId, side: row.side,
+        sizeUsd: row.sizeUsd, round: row.roundOpenTs ? { openTs: row.roundOpenTs, closeTs: row.roundCloseTs } : undefined,
+        roundOpenTs: row.roundOpenTs ?? null, roundCloseTs: row.roundCloseTs ?? null,
+        feeRate, feeExponent,
+      });
+      this.journal.attachOrderEvidence(row.clientOrderId, {
+        orderId: row.orderId, maker, tokenId: row.tokenId, slug: row.slug, side: row.side,
+        sizeUsd: row.sizeUsd, limitPrice: row.limitPrice, feeRate, feeExponent,
+      });
+      if (assumed) {
+        this.emit("log", {
+          level: "warn",
+          message: `resting_fee_assumed: ${row.orderId} was journaled without a fee schedule; using ${CRYPTO_TAKER_RATE}/${DEFAULT_EXPONENT}`,
+        });
+      }
+      return this.journal.pendingOrder();
+    } catch (err) {
+      try { this.journal.completeOrder(row.clientOrderId); } catch { /* a half-made lock is worse than none */ }
+      this.emit("log", { level: "warn", message: `resting_adopt_failed: ${String(err.message || err)}` });
+      return null;
+    }
   }
 
   _probeResting(orderId) {
@@ -2582,6 +2647,9 @@ class Engine {
         type: "order_live", mode: "auto", orderId, clientOrderId, side,
         sizeUsd: placed.sizeUsd, limitPrice: placed.limitPrice, shares: placed.shares,
         tokenId: placed.tokenId, slug: placed.slug,
+        // Kept with the order so a restart can rebuild the intent that proves the fill:
+        // reconciliation refuses an order whose fee schedule it cannot check.
+        feeRate: quote && quote.feeRate, feeExponent: quote && quote.feeExponent,
         roundOpenTs: round && round.openTs, roundCloseTs: closeTs || null, holdMs,
       });
       this.emit("log", {

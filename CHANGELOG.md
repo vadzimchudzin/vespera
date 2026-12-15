@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Trading could not be started again after a resting limit filled while the app was down.** A GTC entry that filled as maker during a restart stopped every Start with `resting_order_recovered`, while **Check order** answered «Неразобранных ордеров нет» — the two answers together left the session permanently stuck, with the real position on Polymarket unbooked. The halt carried no pending intent, so nothing could be reconciled: `inspectPendingOrder()` had nothing to inspect and `start()` refused before it could proceed. A recovered fill (and a recovered order whose final state could not be read) now leaves a durable pending intent with the order's hash, token and fee schedule, so **Check order** reads the venue and books the confirmed fill as before. Orders journaled by an older build carry no fee schedule; for those the documented crypto schedule (`0.07`/`1`) is assumed and logged as `resting_fee_assumed` — a maker fill pays no fee either way, and a taker leg whose real rate differs is still refused instead of booked.
+- **A booked resting fill stopped every later Start.** `_recoverResting()` treated an order as unresolved unless an `order_closed` row existed for it, so once a recovered fill had been reconciled into `order_sent` the next Start stopped on the very same order again, forever. An order counts as finished when any outcome for it is durable — closed unfilled, booked as a fill, settled, or released — and the check reads both the log tail and the checkpoint, since `order_closed` is only a diagnostic row.
+- **A resting order's fee schedule is journaled with it.** `order_live` now carries `feeRate`/`feeExponent`, so a restart rebuilds an intent that reconciliation can actually verify.
+
 ## 0.31.5 — 2026-12-01
 
 ### Changed
