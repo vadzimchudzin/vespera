@@ -1,6 +1,6 @@
 {
-  "version": "0.31.9",
-  "reason": "Desktop ergonomics, AI recovery and research accuracy",
-  "baselineCommit": "7d501c8a61a27474027958eb0594420e7d392c83",
+  "version": "0.31.13",
+  "reason": "Trading starts again after a resting limit filled while the app was down",
+  "baselineCommit": "18f7600",
   "attempt": 1
 }

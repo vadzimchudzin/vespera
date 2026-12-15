@@ -26,6 +26,28 @@ The API uses authenticated `/v1/status`, `/v1/snapshot`, `/v1/events`, `/v1/comm
 
 `VESPERA_HOST` defaults to `127.0.0.1`; expose it beyond loopback only behind a trusted network boundary and TLS. The service does not provide browser CORS access.
 
+## Upgrading an installed server
+
+Run [`upgrade.sh`](upgrade.sh) as root from the repository root on the server:
+
+```sh
+sudo ./deploy/upgrade.sh
+```
+
+It stops the service and confirms it exited, takes a checksummed stopped-service
+backup under `/var/backups/vespera`, copies this source to `/opt/vespera`,
+installs production dependencies, restarts the service and waits for `/healthz`,
+then runs the preflight check. It never touches the data directory, the token
+file, the journal, the pending-order marker or the owner record, and it never
+presses Start. Paths and the service name can be overridden with
+`VESPERA_APP_DIR`, `VESPERA_DATA_DIR`, `VESPERA_SERVER_TOKEN_FILE`,
+`VESPERA_BACKUP_ROOT`, `VESPERA_HEALTH_URL` and `VESPERA_SERVICE`.
+
+A restart is the moment a resting limit can be left behind: an order the previous
+build placed and did not close comes back as a pending intent, so press Start
+once, then **Check order** in Telegram (or **Inspect order** on the desktop) if
+the engine pauses with `resting_order_recovered`, and Start again.
+
 ## Production checklist
 
 - Provision a trusted server and an HTTPS API endpoint with a valid certificate.
