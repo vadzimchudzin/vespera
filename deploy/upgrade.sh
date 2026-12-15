@@ -35,6 +35,7 @@ fail() { printf 'upgrade refused: %s\n' "$*" >&2; exit 1; }
 command -v node >/dev/null || fail "node is not installed"
 command -v npm >/dev/null || fail "npm is not installed"
 command -v rsync >/dev/null || fail "rsync is not installed"
+id vespera >/dev/null 2>&1 || fail "the vespera service account does not exist, so the service cannot run"
 
 VERSION="$(node -p "require('$SOURCE_DIR/package.json').version")"
 say "Upgrading $APP_DIR to Vespera $VERSION from $SOURCE_DIR"
