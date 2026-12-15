@@ -11,6 +11,7 @@ const os = require("os");
 const path = require("path");
 const { Engine } = require("./engine");
 const { PolymarketAdapter } = require("./brokers/polymarketAdapter");
+const { inspectOrder } = require("./brokers/orderEvidence");
 
 const HASH = `0x${"a".repeat(64)}`;
 const dirs = [];
@@ -259,6 +260,77 @@ async function run() {
     assert.strictEqual(cancelled, 0, "a filled order is not cancelled");
     assert.ok(/resting_order_recovered/.test(String(e.pauseReason)));
     assert.ok(e.journal.entries.some((x) => x.type === "order_recovered_fill" && x.matched === 10));
+  }
+
+  // Reported in the field: the order filled as MAKER while the app was down, so every
+  // Start stopped with `resting_order_recovered` while "Check order" answered "no
+  // unresolved order" — the halt carried no intent, so nothing could ever clear it.
+  // The halt must leave an order that Check order can reconcile, and once its fill is
+  // booked the same order must never stop a Start again.
+  {
+    const root = dir();
+    const maker = `0x${"1".repeat(40)}`;
+    // The round the order belonged to closed while the app was down.
+    const roundCloseTs = Date.now() - 300_000;
+    const roundOpenTs = roundCloseTs - 900_000;
+    const seed = new Engine({
+      userDataDir: root,
+      settings: { mode: "auto", dryRun: false, baseUsd: "4.00", walletAddress: maker },
+      market: { bars: [], on() {}, start() {}, stop() {} },
+      live: { hasPrivateKey() { return true; }, async getQuote() { return { ok: true, price: 0.42, minOrderSize: 5 }; } },
+    });
+    seed.journal.write({
+      type: "order_live", mode: "auto", orderId: HASH, clientOrderId: "2026-11-26-5m-1795678500000-UP-1",
+      side: "UP", sizeUsd: "4.00", limitPrice: 0.42, shares: 9.52, tokenId: "123", slug: "btc-updown-5m-1",
+      feeRate: 0.05, feeExponent: 1, roundOpenTs, roundCloseTs, holdMs: 45000,
+    });
+
+    // Polymarket's answer for the purged order of a closed round: the fill is proven
+    // by our own confirmed trades, and the fee schedule comes from the journal row.
+    const makerRow = { id: "m1", taker_order_id: `0x${"b".repeat(64)}`, asset_id: "456", side: "BUY", trader_side: "MAKER",
+      status: "CONFIRMED", size: "6", price: "0.58", fee_rate_bps: "1000",
+      maker_orders: [{ order_id: HASH, maker_address: maker, asset_id: "123", side: "BUY", matched_amount: "6", price: "0.42", fee_rate_bps: "" }] };
+    const venue = {
+      async getOrder() { return { ok: true, status: 200, json: null }; },
+      async getTrade() { throw new Error("a purged order has no associate_trades"); },
+      async listTrades() { return { ok: true, json: { data: [makerRow], next_cursor: "LTE=" } }; },
+    };
+    let cancelled = 0;
+    const e = new Engine({
+      userDataDir: root,
+      settings: { mode: "auto", dryRun: false, baseUsd: "4.00", walletAddress: maker },
+      market: { bars: [], on() {}, start() {}, stop() {} },
+      live: {
+        hasPrivateKey() { return true; },
+        async getQuote() { return { ok: true, price: 0.42, minOrderSize: 5 }; },
+        async probeOrder() { return { ok: true, status: "MATCHED", matched: 6, size: 9.52 }; },
+        async cancelOrder() { cancelled += 1; return { ok: true }; },
+        inspectOrder: (pending) => inspectOrder(venue, pending, maker),
+      },
+    });
+    const started = await e.start({ confirmLive: true });
+    assert.strictEqual(started.reason, "resting_order_recovered");
+    assert.strictEqual(cancelled, 0, "a filled order is never withdrawn");
+
+    const pending = e.journal.pendingOrder();
+    assert.ok(pending, `Check order needs an intent, got ${e.pauseReason}`);
+    assert.strictEqual(pending.evidence.orderId, HASH);
+    assert.strictEqual(pending.evidence.feeExponent, 1, "the fee schedule survives the restart on the order row");
+    assert.strictEqual((await e.start({ confirmLive: true })).reason, "order_outcome_unknown", "Start is refused while the order is unresolved");
+
+    const inspected = await e.inspectPendingOrder();
+    assert.strictEqual(inspected.ok, true, `Check order must reconcile the recovered fill, got ${inspected.reason}`);
+    assert.strictEqual(inspected.order.shares, 6);
+    const resolved = await e.resolvePendingOrder({ clientOrderId: pending.clientOrderId, orderId: HASH, confirm: true });
+    assert.strictEqual(resolved.ok, true, resolved.reason);
+    assert.strictEqual(Number(e.liveBet.shares), 6, "the confirmed maker fill is booked");
+    assert.strictEqual(e.journal.pendingOrder(), null);
+
+    // The loop that stopped the client: the same order must not halt the next Start.
+    const again = await e.start({ confirmLive: true });
+    assert.notStrictEqual(again.reason, "resting_order_recovered", "a booked fill no longer blocks trading");
+    assert.strictEqual(again.ok, true, JSON.stringify(again));
+    e.dispose();
   }
 
   // Adapter: a GTC answers with a hash, and a missing hash is an unknown outcome.

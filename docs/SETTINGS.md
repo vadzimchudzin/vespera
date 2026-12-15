@@ -111,11 +111,13 @@ in `order_live` while they wait — Stop cancels within one poll (2 s), and a ca
 that fails pauses the session instead of trading on with an order nobody tracks.
 
 Because a resting order can outlive the process, its hash is written to the
-journal before the wait begins. On the next start the engine reads the last
-`order_live` without an `order_closed` and settles it first: nothing new is opened
+journal before the wait begins, together with its fee schedule. On the next start
+the engine reads the last `order_live` and settles it first: nothing new is opened
 until that order is withdrawn. If it filled while the app was down, the engine
-stops with `resting_order_recovered` and asks for reconciliation rather than
-guessing what the position is.
+stops with `resting_order_recovered`, keeps the order as a pending intent — so
+**Check order** can read the venue and book the confirmed fill — and asks for that
+check instead of guessing what the position is. Once the fill is booked, or the
+round's result is recorded, the same order never blocks a Start again.
 
 The plan shows a fresh series at the last available quote, or an explicit
 0.50 estimate when no quote is available. It includes fees and stops at the
