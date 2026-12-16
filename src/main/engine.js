@@ -2520,13 +2520,27 @@ class Engine {
     if (!opened.length) return null;
     const last = opened[opened.length - 1];
     if (this._restingSettled(last)) return null;
+    // Older builds logged matches without a pending intent. A stale zero must
+    // not erase that evidence, even after another restart.
+    let observedMatched = 0;
+    for (const row of entries) {
+      if (row?.type === "order_recovered_fill" && row.orderId === last.orderId && row.matched > observedMatched) {
+        observedMatched = Number(row.matched);
+      }
+    }
+    const remember = (probe) => {
+      if (probe?.ok && probe.matched > observedMatched) {
+        observedMatched = probe.matched;
+        this.journal.write({ type: "order_recovered_fill", orderId: last.orderId, matched: observedMatched });
+      }
+    };
     const probe = await this._probeResting(last.orderId);
-    if (probe.ok && probe.matched > 0) {
-      this.journal.write({ type: "order_recovered_fill", orderId: last.orderId, matched: probe.matched });
+    remember(probe);
+    if (observedMatched > 0) {
       // Leave the order findable: without a pending intent no reconciliation could
       // ever book it, and every later Start would stop on the same order again.
-      this._adoptRestingAsPending(last);
-      this._haltResting(`resting_order_recovered: ${last.orderId} matched ${probe.matched} shares while Vespera was not running; check the order before trading`);
+      this._adoptRestingAsPending(last, observedMatched);
+      this._haltResting(`resting_order_recovered: ${last.orderId} matched ${observedMatched} shares while Vespera was not running; check the order before trading`);
       return last.orderId;
     }
     if (this._restingClosedUnfilled(probe)) {
@@ -2545,7 +2559,8 @@ class Engine {
       this.emit("log", { level: "warn", message: `resting_recovered: withdrew ${last.orderId} left over from the previous run` });
     } else {
       const reason = final?.reason || cancelled.reason || final?.status || "unknown";
-      this._adoptRestingAsPending(last);
+      remember(final);
+      this._adoptRestingAsPending(last, observedMatched);
       this._haltResting(`resting_order_recovered: ${last.orderId} has an unverified final fill (${reason}); check the order before trading`);
     }
     return last.orderId;
@@ -2571,7 +2586,7 @@ class Engine {
   }
 
   /** Give a recovered resting order the durable intent reconciliation needs. */
-  _adoptRestingAsPending(row) {
+  _adoptRestingAsPending(row, observedMatched) {
     if (this.journal.pendingOrder() || !row?.clientOrderId) return null;
     if (!/^0x[a-f0-9]{64}$/i.test(row.orderId || "")) return null;
     // Orders journaled before the fee schedule travelled with the order carry none.
@@ -2588,7 +2603,7 @@ class Engine {
     if (!maker) return null;
     try {
       this.journal.beginOrder({
-        mode: "auto", dryRun: false, clientOrderId: row.clientOrderId, side: row.side,
+        mode: "auto", dryRun: false, clientOrderId: row.clientOrderId, side: row.side, observedMatched,
         sizeUsd: row.sizeUsd, round: row.roundOpenTs ? { openTs: row.roundOpenTs, closeTs: row.roundCloseTs } : undefined,
         roundOpenTs: row.roundOpenTs ?? null, roundCloseTs: row.roundCloseTs ?? null,
         feeRate, feeExponent,

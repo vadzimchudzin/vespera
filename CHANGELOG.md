@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.14 — 2026-12-16
+
+### Fixed
+
+- Recovery keeps the largest previously observed matched quantity for a resting order. A later zero or an incomplete set of trades cannot clear that evidence.
+- Telegram distinguishes an unavailable lookup from a confirmed outcome. Keep trading paused while the outcome is unknown.
+- The server upgrade checks Node.js and sudo up front, bounds its health probe and reports failed preflight as a failure.
+
 ## 0.31.13 — 2026-12-10
 
 ### Fixed

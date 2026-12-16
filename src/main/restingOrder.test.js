@@ -262,6 +262,33 @@ async function run() {
     assert.ok(e.journal.entries.some((x) => x.type === "order_recovered_fill" && x.matched === 10));
   }
 
+  // A later zero must not erase a fill seen before a restart or during cancellation.
+  for (const when of ["previous run", "on start", "after cancel"]) {
+    const maker = `0x${"1".repeat(40)}`;
+    let canceled = false;
+    const e = engine({
+      walletAddress: maker,
+      async probeOrder() {
+        const matched = when === "on start" || (when === "after cancel" && canceled) ? 3 : 0;
+        return { ok: true, status: canceled || when === "previous run" ? "CANCELED" : "LIVE", matched, size: 10 };
+      },
+      async cancelOrder() { canceled = true; return { ok: true }; },
+    });
+    e.journal.write({ type: "order_live", orderId: HASH, clientOrderId: "recover", side: "UP",
+      sizeUsd: "5.00", limitPrice: 0.5, tokenId: "123", feeRate: 0.05, feeExponent: 1 });
+    if (when === "previous run") e.journal.write({ type: "order_recovered_fill", orderId: HASH, matched: 3 });
+    assert.strictEqual((await e.start({ confirmLive: true })).reason, "resting_order_recovered", when);
+    const pending = e.journal.pendingOrder();
+    assert.strictEqual(pending?.observedMatched, 3, when);
+    const stale = {
+      async getOrder() { return { ok: true, json: { id: HASH, maker_address: maker, asset_id: "123",
+        side: "BUY", status: "CANCELED", size_matched: "0", associate_trades: [] } }; },
+      async getTrade() { throw new Error("unexpected trade lookup"); },
+    };
+    assert.strictEqual((await inspectOrder(stale, pending, maker)).ok, false, when);
+    e.dispose();
+  }
+
   // Reported in the field: the order filled as MAKER while the app was down, so every
   // Start stopped with `resting_order_recovered` while "Check order" answered "no
   // unresolved order" — the halt carried no intent, so nothing could ever clear it.
@@ -318,6 +345,9 @@ async function run() {
     assert.strictEqual(pending.evidence.feeExponent, 1, "the fee schedule survives the restart on the order row");
     assert.strictEqual((await e.start({ confirmLive: true })).reason, "order_outcome_unknown", "Start is refused while the order is unresolved");
 
+    makerRow.maker_orders[0].matched_amount = "5";
+    assert.strictEqual((await e.inspectPendingOrder()).reason, "trade_evidence_incomplete");
+    makerRow.maker_orders[0].matched_amount = "6";
     const inspected = await e.inspectPendingOrder();
     assert.strictEqual(inspected.ok, true, `Check order must reconcile the recovered fill, got ${inspected.reason}`);
     assert.strictEqual(inspected.order.shares, 6);

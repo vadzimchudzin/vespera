@@ -1,6 +1,6 @@
 {
-  "version": "0.31.13",
-  "reason": "Trading starts again after a resting limit filled while the app was down",
-  "baselineCommit": "18f7600",
+  "version": "0.31.14",
+  "reason": "Preserve observed resting fills across recovery and reject incomplete trade evidence",
+  "baselineCommit": "a04a772",
   "attempt": 1
 }

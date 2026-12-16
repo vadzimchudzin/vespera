@@ -16,8 +16,8 @@ const PAUSE = [
   [/^final_settlement_pending(?::.*)?$/, "ждём окончательный результат раунда"],
   [/^venue_down(?::.*)?$/, "биржа недоступна"],
   [/^feed_source_not_binance_com(?::.*)?$/, "свечи идут не с Binance.com"],
-  // Both locks are cleared by the same one tap, so both say so instead of showing a raw code.
-  [/^resting_order_recovered(?::.*)?$/, "лимитный ордер исполнился, пока программа была закрыта: нажмите «Проверить ордер»"],
+  // Recovery can also mean that the exchange has not confirmed the outcome yet.
+  [/^resting_order_recovered(?::.*)?$/, "после перезапуска нужно сверить лимитный ордер: нажмите «Проверить ордер»"],
   [/^order_outcome_unknown(?::.*)?$/, "исход ордера неизвестен: нажмите «Проверить ордер»"],
   [/^risk halt$/, "остановка защитой"],
   [/^none$/, "нет"],

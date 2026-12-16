@@ -61,6 +61,7 @@ function tally(trades, prepared) {
 
 function filled(pending, prepared, sums, status, ids, feeSource) {
   const { shares, spent, fee } = sums;
+  if (shares + 1e-6 < Number(pending.observedMatched || 0)) return fail("trade_evidence_incomplete");
   return {
     ok: true, kind: "filled",
     order: { side: pending.side, orderId: prepared.orderId, tokenId: prepared.tokenId, slug: prepared.slug,
