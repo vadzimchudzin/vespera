@@ -31,7 +31,7 @@ The API uses authenticated `/v1/status`, `/v1/snapshot`, `/v1/events`, `/v1/comm
 Run [`upgrade.sh`](upgrade.sh) as root from the repository root on the server:
 
 ```sh
-sudo ./deploy/upgrade.sh
+sudo bash deploy/upgrade.sh
 ```
 
 It stops the service and confirms it exited, takes a checksummed stopped-service

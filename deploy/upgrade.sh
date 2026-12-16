@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# Vespera 0.31.13 — deploy the server from the phone, without GitHub Actions.
+# Vespera 0.31.13 — update a running server to the checkout's source.
 #
 # GitHub Actions on this account refuses to start jobs ("recent account payments
-# have failed"), so the installers cannot be built there. The desktop app is not
-# what trades on the server: the server runs plain Node. This bundle ships the
-# source of the commit that was merged, so the server can be updated over SSH.
+# have failed"), so the desktop installers cannot be built there. The server does
+# not run the desktop app: it runs plain Node from /opt/vespera. This script
+# updates that source, so a server can be updated without a build host.
 #
-# Usage, as root on the server, in an empty directory:
-#   tar -xzf vespera-0.31.13-source.tar.gz
-#   cd vespera-0.31.13 && sudo ./deploy/upgrade.sh
+# Usage, as root on the server, in a checkout of the wanted commit:
+#   sudo bash deploy/upgrade.sh
 #
-# What upgrade.sh does: stop the service and prove it stopped, take a checksummed
-# backup under /var/backups/vespera, copy the source to /opt/vespera, install
-# production dependencies, restart, wait for /healthz, run preflight.
+# What it does: stop the service and prove it stopped, take a checksummed backup
+# under /var/backups/vespera, copy the source to /opt/vespera, install production
+# dependencies, restart, wait for /healthz, run preflight.
 # It never deletes data, never rotates a token, never presses Start.
 set -euo pipefail
 
