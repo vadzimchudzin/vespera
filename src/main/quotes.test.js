@@ -598,22 +598,43 @@ async function payoutCase({ payout, side, settleClose, expectPnl, label }) {
     assert.deepStrictEqual(await resolver.resolvedOutcome("btc-updown-15m-1"), { resolved: true, outcome: "DOWN" });
     assert.deepStrictEqual(await resolver.resolvedOutcome("btc-updown-15m-1", { tokenId: "111", side: "UP" }), { resolved: true, outcome: "DOWN" });
     assert.deepStrictEqual(await resolver.resolvedOutcome("btc-updown-15m-1", { tokenId: "222", side: "UP" }), { resolved: false }, "same market must contain the held outcome token");
-    const autoResolved = new PolymarketAdapter({
-      client: { eventBySlug: async () => ({ ok: true, json: { markets: [{ closed: true, automaticallyResolved: true, outcomes: '["Up","Down"]', outcomePrices: '["0","1"]' }] } }) },
-    });
-    assert.deepStrictEqual(await autoResolved.resolvedOutcome("btc-updown-15m-1"), { resolved: true, outcome: "DOWN" }, "explicit automatic settlement plus exact binary prices confirms the result");
     const open = new PolymarketAdapter({
       client: { eventBySlug: async () => ({ ok: true, status: 200, json: { markets: [{ closed: false }] } }) },
     });
     assert.deepStrictEqual(await open.resolvedOutcome("x"), { resolved: false });
     for (const patch of [{ umaResolutionStatus: "proposed" }, { umaResolutionStatus: null }, { outcomePrices: '["0.01","0.99"]' }, { outcomePrices: '["0.5","0.5"]' }]) {
       const pending = new PolymarketAdapter({ client: { eventBySlug: async () => ({ ok: true, json: { markets: [{ closed: true, umaResolutionStatus: "resolved", outcomes: '["Up","Down"]', outcomePrices: '["0","1"]', ...patch }] } }) } });
-      assert.deepStrictEqual(await pending.resolvedOutcome("x"), { resolved: false }, "invalid status or non-binary prices do not prove final resolution");
+      assert.deepStrictEqual(await pending.resolvedOutcome("x"), { resolved: false }, "price and closure alone do not prove final resolution");
     }
-    const invalidAutoFlag = new PolymarketAdapter({
-      client: { eventBySlug: async () => ({ ok: true, json: { markets: [{ closed: true, automaticallyResolved: "true", outcomes: '["Up","Down"]', outcomePrices: '["0","1"]' }] } }) },
-    });
-    assert.deepStrictEqual(await invalidAutoFlag.resolvedOutcome("x"), { resolved: false }, "automatic settlement must be an explicit boolean");
+  }
+
+  // Chainlink auto-resolution without an UMA proposal, as returned by Gamma.
+  {
+    const slug = "btc-updown-5m-1797442500";
+    const bet = { slug, side: "DOWN", tokenId: "222" };
+    const market = { slug, version: "v2", positionIds: ["111", "222"], outcomes: '["Up","Down"]',
+      closed: true, acceptingOrders: false, automaticallyResolved: true, umaResolutionStatuses: "[]",
+      resolutionSource: "https://data.chain.link/streams/btc-usd-twap-60s-streams", outcomePrices: '["0","1"]' };
+    const resolve = (patch = {}, position = bet, event = {}) => {
+      const json = { slug, closed: true, markets: [{ ...market, ...patch }], ...event };
+      const adapter = new PolymarketAdapter({ client: { eventBySlug: async () => ({ ok: true, json }) } });
+      return adapter.resolvedOutcome(slug, position);
+    };
+    assert.deepStrictEqual(await resolve(), { resolved: true, outcome: "DOWN" });
+    assert.deepStrictEqual(await resolve({ outcomePrices: [1, 0], umaResolutionStatuses: [] }), { resolved: true, outcome: "UP" });
+    for (const patch of [
+      { closed: false }, { acceptingOrders: true }, { automaticallyResolved: "true" }, { automaticallyResolved: false },
+      { umaResolutionStatus: "proposed" }, { umaResolutionStatus: "disputed" },
+      { umaResolutionStatuses: '["disputed"]' }, { umaResolutionStatuses: "invalid" },
+      { slug: "other" }, { resolutionSource: "https://data.chain.link/streams/eth-usd-twap-60s-streams" },
+      { positionIds: ["222", "111"] }, { outcomePrices: ["0.01", "0.99"] },
+      { outcomePrices: [null, "1"] }, { outcomePrices: [false, true] }, { outcomePrices: ["1", "1"] },
+    ]) assert.deepStrictEqual(await resolve(patch), { resolved: false }, JSON.stringify(patch));
+    for (const event of [{ slug: "other" }, { closed: false }, { markets: [market, market] }]) {
+      assert.deepStrictEqual(await resolve({}, bet, event), { resolved: false });
+    }
+    assert.deepStrictEqual(await resolve({}, null), { resolved: false });
+    assert.deepStrictEqual(await resolve({}, { ...bet, slug: "other" }), { resolved: false });
   }
 
   // Derivation stores the credentials on the adapter.

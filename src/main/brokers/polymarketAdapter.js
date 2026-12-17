@@ -31,6 +31,19 @@ const ORDER_TYPE = "FAK";
 // Zero-fill outcomes: nothing matched, so a retry cannot double the position.
 const NOTHING_FILLED = /couldn't be fully filled|fully filled or killed|no orders found to match|no match|not enough liquidity/i;
 
+// Chainlink rounds can settle without an UMA proposal. Never override a
+// pending or disputed UMA result, or infer finality from prices alone.
+function automaticFinal(event, market, slug) {
+  if (market.automaticallyResolved !== true || market.umaResolutionStatus != null ||
+      market.acceptingOrders !== false || event.closed !== true || event.slug !== slug ||
+      market.slug !== slug || event.markets?.length !== 1) return false;
+  const asset = /^([a-z0-9]+)-updown-/.exec(slug)?.[1];
+  if (!asset || market.resolutionSource !== `https://data.chain.link/streams/${asset}-usd-twap-60s-streams`) return false;
+  const history = market.umaResolutionStatuses;
+  return history == null || (Array.isArray(history) && history.length === 0) ||
+    (typeof history === "string" && /^\s*\[\s*\]\s*$/.test(history));
+}
+
 // Read only. Never grant approvals or refresh the venue cache automatically.
 function v3Allowance(json) {
   const hit = Object.entries(json?.allowances || {}).find(([address]) => address.toLowerCase() === EXCHANGE_V3_ADDRESS.toLowerCase());
@@ -1027,16 +1040,15 @@ class PolymarketAdapter {
     const market = Array.isArray(res.json.markets) && res.json.markets[0] ? res.json.markets[0] : res.json;
     if (bet) {
       const round = normalizeRound(res.json, slug);
-      if (!bet.tokenId || !round?.tokens[bet.side] || round.tokens[bet.side] !== String(bet.tokenId) || (market.slug && market.slug !== slug)) return { resolved: false };
+      if ((bet.slug && bet.slug !== slug) || !bet.tokenId || !round?.tokens[bet.side] ||
+          round.tokens[bet.side] !== String(bet.tokenId) || (market.slug && market.slug !== slug)) return { resolved: false };
     }
-    // Gamma can mark an automatically settled market closed before exposing
-    // UMA's status field. Accept that path only with its explicit boolean flag;
-    // exact binary prices and known outcome labels below remain mandatory.
-    const confirmedResolution = market.umaResolutionStatus === "resolved" || market.automaticallyResolved === true;
-    if (market.closed !== true || !confirmedResolution) return { resolved: false };
+    if (market.closed !== true) return { resolved: false };
+    if (market.umaResolutionStatus !== "resolved" &&
+        (!bet || !automaticFinal(res.json, market, slug))) return { resolved: false };
     const outcomes = parseList(market.outcomes).map((o) => String(o).toLowerCase());
-    const prices = parseList(market.outcomePrices).map(Number);
-    if (prices.length !== 2 || outcomes.length !== 2 || prices.filter((p) => p === 1).length !== 1 || prices.filter((p) => p === 0).length !== 1) return { resolved: false };
+    const prices = parseList(market.outcomePrices).map((p) => p === "0" ? 0 : p === "1" ? 1 : p);
+    if (prices.length !== 2 || outcomes.length !== 2 || !prices.includes(1) || !prices.includes(0)) return { resolved: false };
     const winner = prices.findIndex((p) => p === 1);
     if (winner < 0 || !outcomes[winner]) return { resolved: false };
     const name = outcomes[winner];

@@ -54,12 +54,15 @@ The authoritative outcome determines whether remaining shares pay out. The
 whole position's net P&L, including confirmed partial sales and fees,
 determines the ladder result. This deliberately waits rather than replaying
 later trades after a correction.
-Finality requires `closed: true`, either `umaResolutionStatus: "resolved"` or
-the explicit boolean `automaticallyResolved: true`, exact binary 0/1 prices,
-known Up/Down outcome labels and the original held token in the requested
-round. The automatic-resolution flag is an alternative confirmation only.
-Closed status, prices alone, a proposed result or a quote of 0.99 is not proof.
-The trading session is paused while waiting (`final_settlement_pending`): no new entry is
+Finality requires `closed: true`, exact binary 0/1 prices and the original
+held token in the requested round. Normally Gamma must report
+`umaResolutionStatus: "resolved"`. For Chainlink Up/Down TWAP rounds without
+an UMA status or history, Gamma must explicitly report `automaticallyResolved: true`
+and `acceptingOrders: false`. The closed event and its single market must
+both match the requested slug and the market must name the asset's Chainlink
+60-second TWAP stream. A closed
+market, a proposed result or a quote of 0.99 alone is not proof. The trading
+session is paused while waiting (`final_settlement_pending`): no new entry is
 made before the real result is applied to P&L and the series. If the session
 was trading when the wait began — or Start was asked (with the real-money
 confirmation) during the wait, as the server does after a restart — it starts

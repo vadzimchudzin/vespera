@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.17 — 2026-12-17
+
+### Fixed
+
+- Match the execution server’s Chainlink settlement checks. An automatic flag alone cannot override a proposed or disputed UMA outcome, an open market, a mismatched round or invalid binary prices.
+
 ## 0.31.16 — 2026-12-17
 
 ### Fixed

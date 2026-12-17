@@ -1,14 +1,14 @@
-# Vespera 0.31.16 — automatic Polymarket settlement
+# Vespera 0.31.17 — automatic Polymarket settlement
 
-## Changes since 0.31.15
+## Changes since 0.31.16
 
-- Closed Polymarket rounds explicitly marked as automatically resolved no longer block the ladder when the UMA status is absent. Exact binary prices, recognized outcome labels and the existing token checks are still required.
+- Automatic settlement now requires the same independent Chainlink evidence as the execution server. Proposed or disputed UMA results, missing token evidence and malformed prices cannot advance the ladder.
 
 ## Local verification
 
-- Node.js 22 on Linux: 64/64 test files passed. Extracted the local NSIS installer and verified x64, version 0.31.16 and all 135 tracked source files against the packaged ASAR.
-- Local Windows build SHA-256 (CI builds may differ): `10405cdc584bbdcae1cb653991f803002fa50b5e07677ed1c35a720c94cf4b6f`.
-- Windows x64: unsigned installer. Installation on Windows and the macOS build have not been verified locally.
+- Node.js 22 on Linux: 64/64 test files passed. Extracted the local NSIS installer and verified x64, version 0.31.17 and all 135 tracked source files against the packaged ASAR.
+- Local Windows build SHA-256 (CI builds may differ): `4e0eb574e6db7ae7fe345510de7c2f7e077bcd516769723d3733e93a8d3c3667`.
+- Windows x64: unsigned standalone NSIS installer, maximum compression, differential packaging disabled, en-US and ru locales. Installation on Windows and the macOS build have not been verified locally.
 - In server mode, update the execution server separately; installing the desktop client alone does not update it.
 
 ## Limitations and operator acceptance

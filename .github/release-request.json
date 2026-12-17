@@ -1,6 +1,6 @@
 {
-  "version": "0.31.16",
-  "reason": "Accept confirmed automatic settlement on closed Polymarket rounds",
-  "baselineCommit": "9803876",
+  "version": "0.31.17",
+  "reason": "Require independent Chainlink round evidence for automatic settlement",
+  "baselineCommit": "0fbbad5",
   "attempt": 1
 }
