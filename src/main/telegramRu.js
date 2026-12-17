@@ -7,9 +7,37 @@
 const STATUS = {
   stopped: "остановлена", paused: "на паузе", halt: "остановлена защитой", daily_limit: "дневной лимит потерь",
   running: "работает", watching: "ждёт сетап", warming_up: "загружает историю", order_sent: "ордер отправлен",
-  waiting_settlement: "ждёт результат раунда", venue_down: "биржа недоступна", unknown: "неизвестно", changed: "изменилось",
+  order_live: "лимитный ордер выставлен", waiting_settlement: "ждёт результат раунда", venue_down: "биржа недоступна", unknown: "неизвестно", changed: "изменилось",
 };
-const ORDER = { matched: "исполнен", live: "выставлен", delayed: "задержан", unmatched: "не исполнен", cancelled: "отменён",
+const guidanceRu = {
+  order_outcome_unknown: "Исход ордера неизвестен. Нажмите «Проверить ордер», не отправляйте его повторно.",
+  resting_order_recovered: "После перезапуска найден лимитный ордер. Нажмите «Проверить ордер» и сверьте его с Polymarket.",
+  order_pending: "Ордер обрабатывается. Обновите статус перед следующим действием.",
+  final_settlement_pending: "Ждём окончательный результат раунда на Polymarket. До расчёта новых входов не будет.",
+  final_settlement_failed: "Polymarket не подтвердил итог раунда. Проверьте расчёт в приложении, не запускайте торговлю повторно.",
+  checkpoint_failed: "Не удалось сохранить расчёт. До запуска проверьте диск и журнал на исполнителе.",
+  missing_settlement_bar: "Нет свечи для расчёта раунда. Проверьте источник данных и расчёт в приложении.",
+  waiting_settlement: "Открыта позиция. Дождитесь итога раунда. «Стоп» не закрывает позицию.",
+  test_open_bet: "Открыта тестовая позиция. Проверьте её в приложении.",
+  daily_limit: "Достигнут дневной лимит потерь. Дождитесь следующего дня по времени исполнителя. Новая серия не сбрасывает дневные потери.",
+  halted: "Серия заблокирована защитой. Проверьте убыток и ставку, прежде чем подтверждать новую серию.",
+  budget_exceeded: "Ставка с комиссией превышает остаток бюджета. До запуска проверьте лимиты серии и дня.",
+  venue_down: "Polymarket недоступен. Проверьте соединение и обновите статус.",
+  proxy: "Нет связи через прокси. Проверьте его настройки на исполнителе.",
+  geoblocked: "Торговля в этом регионе недоступна. Не запускайте торговлю на реальные деньги.",
+  auto_not_wired: "Авто не настроен. Проверьте подключение в приложении.",
+  insufficient_balance: "Не хватает средств на ставку и комиссию. Проверьте кошелёк и размер ставки.",
+  below_min_size: "Ставка меньше минимального лота биржи. Проверьте лот и лимиты в приложении.",
+  orders_rejected: "Биржа несколько раз отклонила ордер. До старта проверьте журнал и счёт Polymarket.",
+  processing_error: "Ошибка обработки данных. До запуска проверьте журнал на исполнителе.",
+  feed_source_not_binance_com: "Изменился источник свечей. Проверьте поток данных в приложении.",
+  paused: "Перед запуском проверьте журнал исполнителя и открытые ордера.",
+  stopped: "Новых входов нет. Перед стартом проверьте режим и ставку.",
+  warming_up: "Ждём загрузки истории свечей. Перезапуск не нужен.",
+  watching: "Ждём сигнала стратегии. Ничего делать не нужно.",
+  running: "Стратегия работает. «Стоп» запретит новые входы.",
+};
+const ORDER = { open: "открыт", matched: "исполнен", live: "выставлен", delayed: "задержан", unmatched: "не исполнен", cancelled: "отменён",
   canceled: "отменён", rejected: "отклонён", "unknown status": "статус неизвестен", submitted: "отправлен", filled: "исполнен" };
 const RESULT = { win: "плюс", loss: "минус", refund: "возврат", push: "возврат", unknown: "неизвестно" };
 const PAUSE = [
@@ -31,6 +59,32 @@ function pause(reason) {
 function mode(value) { return value === "paper" ? "Пейпер" : value === "auto" ? "Авто" : value; }
 
 const EXACT = new Map(Object.entries({
+  "Ladder": "Лестница", "Trades": "Сделки", "Retry check": "Проверить ещё раз",
+  "Mode switch blocked. Check the current position and orders.": "Режим не изменён. Проверьте текущую позицию и ордера.",
+  "Menu": "Меню", "Refresh status": "Обновить", "Refresh balance": "Обновить баланс",
+  "Balance": "Баланс", "Strategy": "Стратегия", "Settings": "Настройки", "Help": "Помощь", "Admin": "Доступ",
+  "Start Paper": "Старт · Пейпер", "Start dry run": "Старт · пробный прогон",
+  "Start": "Старт", "Start LIVE": "Старт на реальные деньги", "Stop": "Стоп", "New series": "Новая серия",
+  "Check order": "Проверить ордер", "Check settlement": "Проверить расчёт", "Cancel": "Отмена", "Stop auto-resume": "Отменить автозапуск",
+  "Settlement check failed. Review it in the desktop app.": "Не удалось проверить расчёт. Откройте его в приложении.",
+  "Final result confirmed. Refresh status to check trading.": "Итог раунда подтверждён. Обновите статус, чтобы проверить состояние торговли.",
+  "No result awaiting settlement.": "Нет раунда в ожидании окончательного расчёта.",
+  "Start after settlement": "Старт после расчёта",
+  "Auto-resume pending, subject to checks. Stop cancels it.": "После восстановления или расчёта — автозапуск, если проверки пройдены. «Стоп» отменит его.",
+  "Auto-resume is off.": "Автозапуск выключен.",
+  "Start after settlement requested.": "Запрошен старт после расчёта.",
+  "No immediate start. Resume only after a confirmed result and safety checks.": "Старт не сразу: только после подтверждения итога и проверок безопасности.",
+  "Confirmation canceled or no longer valid.": "Подтверждение отменено или уже недействительно.",
+  "Unable to read status. Check the executor and refresh.": "Не удалось получить статус. Проверьте исполнителя и обновите данные.",
+  "Live orders use real money.": "Ордера на реальные деньги.",
+  "Feed: Binance.US fallback. Signals may differ from Binance.com.": "Свечи с резервной биржи Binance.US. Сигналы могут отличаться от Binance.com.",
+  "Start refused.": "Старт отклонён.",
+  "New series unavailable.": "Новая серия недоступна.",
+  "Settings locked by an order, position or series.": "Настройки заблокированы ордером, позицией или серией.",
+  "Stop prevents new entries; it does not close a position.": "«Стоп» запрещает новые входы, но не закрывает позицию.",
+  "/ladder shows stakes; /trades shows recent results.": "/ladder — ставки по шагам, /trades — последние результаты.",
+  "Check order books a fill only on Polymarket evidence.": "«Проверить ордер» учитывает исполнение только по подтверждению Polymarket.",
+  "/settlement checks the final round result. It does not request a start.": "/settlement — проверить окончательный итог раунда без запроса на старт.",
   "Access is not approved. Request access to use the shared trading book.": "Доступ не подтверждён. Запросите доступ к общему счёту.",
   "Only the root administrator can manage access.": "Доступом управляет только главный администратор.",
   "Choose a control. Trading actions still follow execution ownership and risk checks.": "Выберите действие. Торговые команды проходят те же проверки исполнителя и рисков.",
@@ -71,6 +125,11 @@ const EXACT = new Map(Object.entries({
 }));
 
 const PATTERNS = [
+  [/^Snapshot: (.+) UTC$/, (m) => `Снимок: ${m[1]} UTC`],
+  [/^Market: (.+)$/, (m) => `Рынок: ${m[1]}`],
+  [/^Today: (\S+) · daily loss limit (\S+)$/, (m) => `Сегодня: ${m[1]} · лимит потерь ${m[2] === "off" ? "выкл." : m[2]}`],
+  [/^Base stake: (\S+) · series loss limit (\S+)$/, (m) => `Базовая ставка: ${m[1]} · лимит потерь серии ${m[2] === "off" ? "выкл." : m[2]}`],
+  [/^Candles: (\d+)\/(\d+)$/, (m) => `Свечи: ${m[1]} из ${m[2]}`],
   [/^Execution status: (\w+)(?: · (.+))?$/, (m) => `Торговля: ${status(m[1])}${m[2] ? ` · ${pause(m[2])}` : ""}`],
   [/^Opening signal: (\S+) · \$(\S+)( · Paper)?$/, (m) => `Сигнал на вход: ${m[1]} · $${m[2]}${m[3] ? " · Пейпер" : ""}`],
   [/^Order update: (\S+) · \$(\S+) · ([^@·]+?)( @ \S+)?( · fee \$\S+)?$/, (m) =>
@@ -80,8 +139,8 @@ const PATTERNS = [
   [/^Setup: (.*?)( · v\S+)?( · modified)? · (\S*)$/, (m) => `Сетап: ${m[1]}${m[2] || ""}${m[3] ? " · изменён" : ""} · ${m[4]}`],
   [/^Risk halt: (.+)\. Review the desktop\/server state; Telegram cannot clear safety locks\.$/, (m) =>
     `Остановка защитой: ${m[1] === "execution halted" ? "торговля остановлена" : m[1]}. Проверьте состояние в приложении: из Telegram защиту не снять.`],
-  [/^Execution: (desktop|server) · (\S+) · (running|stopped)$/, (m) =>
-    `Исполнитель: ${m[1] === "server" ? "сервер" : "приложение на ПК"} · ${status(m[2])} · ${m[3] === "running" ? "торговля идёт" : "торговля остановлена"}`],
+  [/^Execution: (desktop|server) · (\S+) · (running|waiting|stopped)$/, (m) =>
+    `Торговля: ${status(m[2])}${m[2] === "waiting_settlement" && m[3] === "stopped" ? " · новые входы отключены" : ""}\nИсполнитель: ${m[1] === "server" ? "сервер" : "приложение на ПК"}`],
   [/^Mode: (\S+)( \(dry run\))?$/, (m) => `Режим: ${mode(m[1])}${m[2] ? " (пробный прогон)" : ""}`],
   [/^Strategy: (.+)$/, (m) => `Стратегия: ${m[1] === "unknown" ? "неизвестно" : m[1]}`],
   [/^Available: (.*)$/, (m) => `Доступны: ${m[1]}`],
@@ -137,4 +196,4 @@ function keyboardToRussian(keyboard) {
   return keyboard.map((row) => Array.isArray(row) ? row.map((key) => key && typeof key.text === "string" ? { ...key, text: line(key.text) } : key) : row);
 }
 
-module.exports = { toRussian, keyboardToRussian };
+module.exports = { toRussian, keyboardToRussian, guidanceRu };

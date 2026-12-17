@@ -199,6 +199,97 @@ async function run() {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 
+  // A manual check must not exhaust the automatic resolver's retry budget.
+  {
+    const dir = tempDir();
+    let ready = false;
+    const { ExecutionHost } = require("./executionHost");
+    const host = new ExecutionHost({ userDataDir: dir, engineOptions: {
+      settings: { mode: "auto", dryRun: false },
+      market: { bars: [], on() {}, start() {}, stop() {} },
+      live: liveWith(() => ({ resolved: ready, outcome: "UP" })),
+    } });
+    const engine = host.engine;
+    await engine.start({ confirmLive: true });
+    engine.liveBet = bet();
+    engine._settleLive({ close: 101, closeTs: 2 });
+    const check = await host.call("reconcileFinalSettlement");
+    assert.equal(check.reason, "final_settlement_pending");
+    assert.equal(engine.snapshot().autoResumePending, true);
+    assert.ok(engine._finalReconcileTimer);
+    assert.ok(!engine.journal.restoreEntries.some((row) => row.type === "settlement_failed"));
+    ready = true;
+    await engine.reconcileFinalSettlement({ attempts: 1 });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(engine.running, true);
+    host.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // A venue outage and a pending settlement can overlap in either order.
+  {
+    const dir = tempDir();
+    let healthy = true;
+    const engine = engineAt(dir, {
+      ...liveWith(() => ({ resolved: true, outcome: "UP" })),
+      async health() { return { ok: healthy }; },
+      async region() { return { ok: true, blocked: false }; },
+    });
+    await engine.start({ confirmLive: true });
+    engine.liveBet = bet();
+    healthy = false;
+    for (let i = 0; i < 3; i++) await engine._healthTick();
+    assert.match(engine.pauseReason, /^venue_down:/);
+    const wait = deferred();
+    const health = engine.live.health;
+    engine.live.health = () => wait.promise;
+    const stale = engine._healthTick();
+    engine._settleLive({ close: 101, closeTs: 2 });
+    wait.resolve({ ok: true });
+    await stale;
+    assert.equal(engine.running, false, "late health reply cannot bypass final settlement");
+    assert.equal(engine.snapshot().autoResumePending, true);
+    engine.live.health = health;
+    await engine.reconcileFinalSettlement({ attempts: 1 });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(engine.running, false);
+    assert.match(engine.pauseReason, /^venue_down:/);
+    assert.ok(engine._healthTimer, "venue checks resume after settlement");
+    healthy = true;
+    await engine._healthTick();
+    assert.equal(engine.running, true);
+    assert.equal(engine.snapshot().autoResumePending, false);
+    engine.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // A failed checkpoint or a Stop at the moment of settlement cancels the restart.
+  for (const failure of ["checkpoint", "stop"]) {
+    const dir = tempDir();
+    const engine = engineAt(dir, liveWith(() => ({ resolved: true, outcome: "UP" })));
+    await engine.start({ confirmLive: true });
+    engine.liveBet = bet();
+    engine._settleLive({ close: 101, closeTs: 2 });
+    if (failure === "checkpoint") {
+      const write = engine.journal.write.bind(engine.journal);
+      engine.journal.write = (row) => {
+        if (row.type === "settled") throw new Error("disk full");
+        return write(row);
+      };
+    } else engine.on(({ type }) => { if (type === "settled") engine.stop(); });
+    const result = await engine.reconcileFinalSettlement({ attempts: 1 });
+    if (failure === "checkpoint") {
+      assert.equal(result.reason, "persistence_failed");
+      assert.equal((await engine.start({ confirmLive: true })).reason, "final_settlement_failed");
+      assert.ok(engine.liveBet);
+    } else assert.ok(result.ok);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(engine.snapshot().autoResumePending, false);
+    assert.equal(engine.running, false);
+    engine.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
   // The session was trading when the round closed: it goes on by itself once the final result is in.
   {
     const dir = tempDir();

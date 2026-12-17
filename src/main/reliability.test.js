@@ -227,6 +227,21 @@ async function run() {
     assert.strictEqual(e._healthTimer, null);
   }
 
+  // A previously confirmed run cannot follow an operator into a different book.
+  for (const change of ["mode", "dryRun"]) {
+    const e = engine({ async health() { return { ok: true }; } });
+    e.running = true;
+    e._startHealth();
+    e.pause("venue_down: timeout");
+    if (change === "mode") await e.setMode("paper");
+    else await e.applySettings({ dryRun: true });
+    assert.equal(e.snapshot().autoResumePending, false);
+    assert.equal(e._healthTimer, null);
+    await e._healthTick();
+    assert.equal(e.running, false);
+    e.dispose();
+  }
+
   // Recovery cannot race a test bet while its region check is pending.
   {
     const wait = deferred();

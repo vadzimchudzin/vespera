@@ -309,6 +309,23 @@ test("venue-down pauses preserve restart intent; permanent stops clear it", asyn
   assert.equal(ctx.service.owner.desiredRunning, false);
 });
 
+test("only an armed settlement wait can persist restart intent", async (t) => {
+  const ctx = await setup();
+  t.after(() => ctx.service.close());
+  await activate(ctx.root);
+  const host = ctx.hosts[0];
+  const call = host.call.bind(host);
+  host.call = (method, args) => method === "start"
+    ? { ok: false, reason: "final_settlement_pending", autoResumePending: Boolean(args[0]?.confirmLive) }
+    : call(method, args);
+  for (const confirmLive of [false, true]) {
+    await request(ctx.root, "/v1/command", { method: "POST", body: {
+      deviceId: DEVICE, requestId: "start-wait-" + confirmLive, method: "start", args: [{ confirmLive }],
+    } });
+    assert.equal(ctx.service.owner.desiredRunning, confirmLive);
+  }
+});
+
 test("a prior explicit run resumes only after restart checks", async (t) => {
   const ctx = await setup();
   await activate(ctx.root);

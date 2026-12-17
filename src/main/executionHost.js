@@ -320,7 +320,7 @@ class ExecutionHost {
         }
         return { ...resolved, kind: inspected.kind, fill: inspected.order || inspected.sale || null, clientOrderId: pending.clientOrderId };
       }
-      case "reconcileFinalSettlement": return e.reconcileFinalSettlement({ attempts: 1 });
+      case "reconcileFinalSettlement": return e.reconcileFinalSettlement({ attempts: 1, manual: true });
       case "setMode":
         await e.setMode(args[0]);
         this.store.save({ mode: e.mode, symbol: e.settings.symbol, timeframe: e.settings.timeframe });

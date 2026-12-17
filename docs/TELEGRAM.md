@@ -36,7 +36,45 @@ Status, balance, strategy, mode, Start, Stop, New series and a restricted set of
 settings use the same execution and risk checks as the desktop. Start enables
 automatic strategy execution; individual strategy bets need no approval.
 Real-money Start and New series require a short-lived, single-use confirmation.
-Stop is immediate. An unknown order or risk halt cannot be cleared through Telegram.
+Stop is immediate and does not close an open position. An unknown order cannot be
+released on trust; New series never cancels a position or resets the daily result.
+
+## Панель на русском
+
+Язык берётся из настроек исполнителя. Начните с **/menu**, а не с **/start**:
+в этом боте `/start` — команда запуска торговли. Используйте личный чат.
+
+* **Обновить** (`/status`) запрашивает новый снимок, не запускает торговлю
+  и не сверяет ордера. Сравните время снимка (UTC), исполнителя, рынок, режим,
+  позицию, шаг серии, потери и результат за день. Навигация обновляет панель
+  на месте, не перезаписывая уведомления о сделках, паузах и подтверждениях.
+  **Меню** возвращает к стратегии, настройкам и управлению доступом (у администратора).
+* **Лестница** (`/ladder`) — текущий шаг и ставка отдельно от плана новой
+  серии при одной цене. Отмечены предел ставки, риск с комиссиями и шаги,
+  на которых даже выигрыш не перекрывает потери. Это оценка, не заявка.
+* **Сделки** (`/trades`) — итог и до пяти последних расчётов выбранного
+  счёта (время UTC, направление, ставка → чистый результат). Открытые и
+  предварительные сделки в итог не входят.
+* **Ждём сигнала / истории** — не остановка. **Автозапуск** означает, что
+  исполнитель ждёт восстановления связи или окончательного расчёта и ещё
+  проверит условия запуска. **Отменить автозапуск** (`/stop`) отменяет это
+  намерение, но не расчёт позиции. Если автозапуск выключен, торговли без
+  нового старта не будет.
+* **Проверить ордер** (`/check`) — когда неизвестно, исполнен ли ордер.
+  Сверка может записать исполнение по доказательствам Polymarket. Не
+  отправляйте ордер повторно. Отмену без исполнения подтверждают в приложении.
+* **Проверить расчёт** (`/settlement`) — когда не подтверждён итог раунда.
+  Это отдельная разовая проверка Polymarket, а не команда старта. Если
+  автозапуск уже разрешён, подтверждение итога может позволить продолжить
+  работу. При неудаче проверьте расчёт в приложении. После окончательного
+  сбоя автозапуск не включается.
+* **Старт после расчёта** запрашивает возобновление, а не новый вход сейчас.
+  Как и обычный старт на реальные деньги, он требует подтверждения за 60 секунд.
+  **Отмена** аннулирует конкретный запрос. Смена раунда, владельца исполнения
+  или параметров риска делает прежнее подтверждение недействительным.
+* **Новая серия** (`/new`) доступна только после остановки и расчёта позиций.
+  Проверьте базовую ставку и убыток перед подтверждением. При дневном лимите
+  дождитесь следующего дня по времени исполнителя.
 
 `/status` and `/balance` name what the balance is: in Paper the virtual book, in Auto the Polymarket wallet, and during a dry run
 the wallet plus the virtual dry-run account on a line of its own (the same rule as the window, `src/shared/balance.js`). A wallet
@@ -48,8 +86,20 @@ Disconnection never authorizes local takeover. Telegram cannot activate an absen
 desktop or create another engine. Switching execution remains a desktop operation.
 
 The bot speaks the interface language of the executor: with Russian selected, notifications, replies and buttons
-are in Russian (`src/main/telegramRu.js`). After a reported stop or pause it also reports when trading goes on
-again — a Start, or the resume after the final settlement — so the last message always tells the present state.
+are in Russian (`src/main/telegramRu.js`). Pause alerts use the snapshot attached to the event.
+After a reported stop or pause the bot also reports a return to trading. Delivery may be
+delayed, so request a fresh snapshot before acting.
+
+## Offline Paper replay
+
+Run `REPLAY_BALANCE=64.24 node scripts/paper-replay.js warmup.csv day1.csv day2.csv > trades.csv`
+with consecutive Binance spot BTCUSDT 5m CSVs (microseconds, no headers).
+The first file warms SMA200/20. The isolated engine starts a fresh $5 ×2 series
+(up to eight steps), never connects to a wallet, and stops after replay.
+The Paper entry is assumed at 0.50 with model fees, not the historical Polymarket ask.
+The CSV contains settled trades; stderr includes rejections, remaining positions and drawdown.
+For button and halt checks with simulated Telegram transport, run
+`node src/main/telegramIntegration.test.js`.
 
 ## Delivery and limits
 
@@ -62,10 +112,10 @@ Telegram failures must not stop the trading engine. A lost send response can
 produce a duplicate notification: Telegram does not provide an idempotency key
 for `sendMessage`. Delivery is not an exactly-once guarantee.
 
-In 0.22.0 source, real-money settlement waits for the final venue outcome;
+Real-money settlement waits for the final venue outcome;
 Telegram receives the final settled event rather than a provisional Binance
-win/loss. Paper and dry run remain Binance-based. The first conservative
-implementation requires a new Start after final settlement. See
+win/loss. Paper and dry run remain Binance-based. An already authorized session
+can resume after final settlement subject to the engine's checks. See
 [RECONCILIATION](RECONCILIATION.md); production fee receipts and account activity
 remain unverified.
 

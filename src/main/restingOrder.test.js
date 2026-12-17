@@ -12,6 +12,7 @@ const path = require("path");
 const { Engine } = require("./engine");
 const { PolymarketAdapter } = require("./brokers/polymarketAdapter");
 const { inspectOrder } = require("./brokers/orderEvidence");
+const { addressFromPrivateKey, orderHash } = require("./brokers/orderSigner");
 
 const HASH = `0x${"a".repeat(64)}`;
 const dirs = [];
@@ -53,6 +54,68 @@ function bets(e) {
 }
 
 async function run() {
+  // Use the actual sizing, signing and evidence paths against a simulated CLOB.
+  // $5 at 0.73 signs 6.84 shares for $4.9932, not the display amount $4.99.
+  for (const scenario of ["late", "never", "stale", "over-limit", "canceled", "conflicting", "cancel-race"]) {
+    const privateKey = "0x" + "11".repeat(32);
+    const maker = addressFromPrivateKey(privateKey);
+    let id, posts = 0, reads = 0, probes = 0, cancels = 0;
+    const canceled = ["canceled", "conflicting"].includes(scenario);
+    const venue = new PolymarketAdapter({ privateKey, walletAddress: maker, slippage: 0,
+      apiKey: "test", apiSecret: "cw==", apiPassphrase: "test", client: {
+        configure() {},
+        async postOrder({ order }) {
+          posts++;
+          id = orderHash(order);
+          return { ok: true, status: 200, json: { success: true, orderID: id, status: "live" } };
+        },
+        async cancelOrder() { cancels++; return { ok: false, status: 400 }; },
+        async getOrder() {
+          probes++;
+          if (scenario === "cancel-race" && !cancels) return { ok: true, json: { id, maker_address: maker,
+            asset_id: "123", side: "BUY", original_size: "6.84", status: "LIVE", size_matched: "0" } };
+          return { ok: true, json: { id, maker_address: maker, asset_id: "123", side: "BUY",
+            original_size: "6.84", status: canceled ? "CANCELED_MARKET_RESOLVED" : "MATCHED",
+            size_matched: canceled ? "0" : scenario === "stale" && probes > 1 ? "5" : "6.84",
+            associate_trades: scenario === "canceled" ? [] : ["trade"] } };
+        },
+        async getTrade() {
+          reads++;
+          return { ok: true, json: [{ id: "trade", trader_side: "TAKER", taker_order_id: id,
+            status: scenario === "never" || (scenario === "late" && reads === 1) ? "MINED" : "CONFIRMED",
+            asset_id: "123", side: "BUY", fee_rate_bps: "700", price: scenario === "over-limit" ? "0.74" : "0.73",
+            size: ["over-limit", "stale"].includes(scenario) ? "5" : "6.84" }] };
+        },
+      } });
+    venue.getBalance = async () => 100;
+    venue.getQuote = async () => ({ ok: true, price: 0.73, tokenId: "123", minOrderSize: 5, tickSize: 0.01,
+      feeRate: 0.07, feeExponent: 1, side: "UP", slug: "fixture", asks: [{ price: "0.73", size: "100" }] });
+    const e = new Engine({ userDataDir: dir(), holdPollMs: 1, live: venue,
+      market: { bars: [], on() {}, start() {}, stop() {} },
+      settings: { mode: "auto", dryRun: false, baseUsd: "5.00", entryStyle: "limit", maxEntryPrice: 0.73 } });
+    e.running = true;
+    if (scenario === "cancel-race") e.settings.holdSeconds = 5;
+    await e._openFromSignal(signal, roundBar());
+    assert.equal(posts, 1, scenario);
+    assert.equal(cancels, scenario === "cancel-race" ? 1 : 0, "do not cancel a terminal order twice");
+    if (scenario === "late" || scenario === "cancel-race") {
+      assert.equal(e.liveBet?.sizeUsd, "4.993200", "wait for confirmation and book the exact signed amount");
+      assert.equal(reads, scenario === "late" ? 2 : 1);
+      assert.equal(e.journal.pendingOrder(), null);
+      assert.equal(e.running, true);
+    } else if (scenario === "canceled") {
+      assert.equal(e.running, true);
+      assert.equal(e.journal.pendingOrder(), null);
+      assert.equal(bets(e).length, 0);
+    } else {
+      assert.equal(e.running, false, scenario);
+      assert.equal(bets(e).length, 0);
+      assert.equal(e.journal.pendingOrder().evidence.sizeUsd, "4.993200");
+      if (scenario === "never") assert.ok(reads > 1 && reads <= 5);
+    }
+    e.dispose();
+  }
+
   // The snapshot is what the panel reads: a field missing here silently resets the UI
   // to its default while the engine keeps the saved value.
   {
@@ -90,7 +153,7 @@ async function run() {
   {
     const cancelled = [];
     const e = engine({
-      async probeOrder() { return { ok: true, status: cancelled.length ? "CANCELED" : "LIVE", matched: 0, size: 10 }; },
+      async probeOrder() { return { ok: true, status: cancelled.length ? "CANCELED" : "LIVE", matched: 0, verifiedZero: true, size: 10 }; },
       async cancelOrder(id) { cancelled.push(id); return { ok: true }; },
       async settleResting() { throw new Error("must not settle an empty order"); },
     });
@@ -129,6 +192,8 @@ async function run() {
     const e = engine({
       async getQuote() { return { ok: true, price: 0.42, limitPrice: 0.42, sizeUsd: "4.00", feeRate: 0.07, feeExponent: 1, minOrderSize: 5, asks: [{ price: "0.5", size: "100" }] }; },
       async marketBuy(p) {
+        p.onPrepared({ orderId: HASH, maker: wallet, tokenId: "t1", slug: "s1",
+          sizeUsd: "3.998400", limitPrice: 0.42, feeRate: 0.07, feeExponent: 1 });
         return { ok: true, live: true, resting: true, orderId: HASH, sizeUsd: p.sizeUsd, shares: 9.52, limitPrice: 0.42, price: 0.42, tokenId: "t1", slug: "s1" };
       },
       async probeOrder() { return cancelled.length ? { ok: true, status: "CANCELED", matched: 6, size: 9.52 } : { ok: true, status: "LIVE", matched: 6, size: 9.52 }; },
@@ -219,7 +284,7 @@ async function run() {
         hasPrivateKey() { return true; },
         async getBalance() { return 100; },
         async getQuote() { return { ok: true, price: 0.5, minOrderSize: 5 }; },
-        async probeOrder() { return { ok: true, status: cancelled ? "CANCELED" : "LIVE", matched: 0, size: 10 }; },
+        async probeOrder() { return { ok: true, status: cancelled ? "CANCELED" : "LIVE", matched: 0, verifiedZero: true, size: 10 }; },
         async cancelOrder(id) { cancelled += 1; assert.strictEqual(id, HASH); return { ok: true }; },
       },
     });

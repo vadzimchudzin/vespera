@@ -698,7 +698,9 @@ class PolymarketAdapter {
       await params.onPrepared({
         orderId: expectedOrderId,
         maker: order.maker, tokenId: String(tokenId), side: params.side,
-        slug: quote?.slug || null, sizeUsd: quote?.sizeUsd || (Number(makerAmount) / 1e6).toFixed(6),
+        // GTC collateral can have sub-cent precision. The rounded display
+        // amount is not the signed upper bound for reconciliation.
+        slug: quote?.slug || null, sizeUsd: (Number(makerAmount) / 1e6).toFixed(6),
         limitPrice: quote?.limitPrice || Number(makerAmount) / Number(takerAmount),
         feeRate: quote?.feeRate, feeExponent: quote?.feeExponent,
       });
@@ -740,7 +742,8 @@ class PolymarketAdapter {
       err.response = res;
       throw err;
     }
-    if (signingRoute.exchangeVersion === 3 && String(res.json.orderID || res.json.orderId || "").toLowerCase() !== expectedOrderId.toLowerCase()) {
+    if ((signingRoute.exchangeVersion === 3 || (orderType === "GTC" && params.onPrepared)) &&
+        String(res.json.orderID || res.json.orderId || "").toLowerCase() !== expectedOrderId.toLowerCase()) {
       throw Object.assign(new Error("order_outcome_unknown: response hash does not identify signed order"), { code: "order_outcome_unknown", ambiguous: true });
     }
     if (orderType === "GTC") {
@@ -835,13 +838,18 @@ class PolymarketAdapter {
   }
 
   /** State of a resting order: still live, partly matched, done. */
-  async probeOrder(orderId) {
+  async probeOrder(orderId, tokenId) {
     if (typeof this.client.getOrder !== "function") return { ok: false, reason: "reconciliation_unsupported" };
     const res = await this.client.getOrder(orderId);
     if (!res || !res.ok || !res.json) {
       return { ok: false, reason: res && res.status === 404 ? "order_not_found" : "order_lookup_unavailable" };
     }
     const json = res.json;
+    if (String(json.id || "").toLowerCase() !== orderId.toLowerCase() ||
+        (tokenId != null && (String(json.asset_id) !== String(tokenId) || String(json.side).toUpperCase() !== "BUY" ||
+          String(json.maker_address || "").toLowerCase() !== this.walletAddress.toLowerCase()))) {
+      return { ok: false, reason: "order_identity_mismatch" };
+    }
     const rawMatched = json.size_matched;
     const matched = Number(rawMatched);
     if ((typeof rawMatched !== "number" && (typeof rawMatched !== "string" || !/^\d+(?:\.\d+)?$/.test(rawMatched))) ||
@@ -852,6 +860,8 @@ class PolymarketAdapter {
       ok: true,
       status: String(json.status || "").toUpperCase().replace(/^ORDER_STATUS_/, ""),
       matched,
+      verifiedZero: Boolean(tokenId && matched === 0 && /^0+(?:\.0+)?$/.test(String(rawMatched)) &&
+        Array.isArray(json.associate_trades) && !json.associate_trades.length),
       size: Number(json.original_size) > 0 ? Number(json.original_size) : null,
     };
   }
@@ -873,26 +883,15 @@ class PolymarketAdapter {
    * confirmed trades on the venue, never from what was requested, so a partial
    * fill is booked as the part that actually happened.
    */
-  async settleResting({ orderId, side, quote, sizeUsd, tokenId, slug } = {}) {
-    // eslint-disable-next-line global-require
-    const { inspectOrder } = require("./orderEvidence");
-    const pending = {
-      side,
-      evidence: {
-        orderId,
-        maker: this.walletAddress,
-        tokenId,
-        slug,
-        sizeUsd: Number(sizeUsd || (quote && quote.sizeUsd) || 0),
-        limitPrice: quote && quote.limitPrice,
-        feeRate: quote && quote.feeRate,
-        feeExponent: quote && quote.feeExponent,
-      },
-    };
-    const result = await inspectOrder(this.client, pending, this.walletAddress);
-    if (!result.ok) {
-      const err = new Error(`order_outcome_unknown: ${result.reason}`);
+  async settleResting({ orderId, pending } = {}) {
+    // Use the same persisted signature parameters and highest observed fill
+    // as a later Check order, not the strategy's earlier indicative quote.
+    const result = pending?.evidence?.orderId?.toLowerCase() === orderId.toLowerCase()
+      ? await this.inspectOrder(pending) : { ok: false, reason: "order_identity_mismatch" };
+    if (!result.ok || result.kind !== "filled") {
+      const err = new Error(`order_outcome_unknown: ${result.reason || result.kind}`);
       err.code = "order_outcome_unknown";
+      err.reason = result.reason;
       err.ambiguous = true;
       throw err;
     }

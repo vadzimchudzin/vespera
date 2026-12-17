@@ -65,6 +65,24 @@ async function run() {
   assert.equal(paged.ok, true, paged.reason);
   assert.equal(paged.order.shares, 9.507585);
 
+  // A purged order may also be a 404. A terminal order can retain the
+  // matched amount but lose its links; then history must cover it exactly.
+  const missing = { ...purged(), async getOrder() { return { ok: false, status: 404 }; } };
+  assert.equal((await inspectOrder(missing, pending, maker, { now: after })).order?.shares, 9.507585);
+  assert.equal((await inspectOrder(missing, pending, maker, { now: closeTs - 1 })).ok, false);
+  const unlinked = (matched) => ({ ...purged(), async getOrder() {
+    return { ok: true, json: { id: orderId, maker_address: maker, asset_id: up, side: "BUY",
+      status: "CANCELED", size_matched: matched, associate_trades: null } };
+  } });
+  assert.equal((await inspectOrder(unlinked("9.507585"), pending, maker, { now: after })).kind, "filled");
+  for (const matched of ["0", "9", "10"]) {
+    assert.equal((await inspectOrder(unlinked(matched), pending, maker, { now: after })).ok, false);
+  }
+  const stalled = { ...purged(), async listTrades() {
+    return { ok: true, json: { data: venueTrades, next_cursor: "same" } };
+  } };
+  assert.equal((await inspectOrder(stalled, pending, maker, { now: after })).reason, "trade_evidence_incomplete");
+
   // While the round is open an empty answer proves nothing: more fills may come.
   assert.equal((await inspectOrder(purged(), pending, maker, { now: closeTs - 1000 })).reason, "order_lookup_unavailable");
   // No trade names the order: not proven filled (and not invented as a loss either).
