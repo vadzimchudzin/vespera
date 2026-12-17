@@ -742,7 +742,7 @@ class PolymarketAdapter {
       err.response = res;
       throw err;
     }
-    if ((signingRoute.exchangeVersion === 3 || (orderType === "GTC" && params.onPrepared)) &&
+    if ((signingRoute.exchangeVersion === 3 || typeof params.onPrepared === "function") &&
         String(res.json.orderID || res.json.orderId || "").toLowerCase() !== expectedOrderId.toLowerCase()) {
       throw Object.assign(new Error("order_outcome_unknown: response hash does not identify signed order"), { code: "order_outcome_unknown", ambiguous: true });
     }

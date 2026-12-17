@@ -102,6 +102,22 @@ async function run() {
   venue.getBalance = async () => null;
   await assert.rejects(venue.marketBuy({ side: "UP", sizeUsd: "5" }), (error) => error.ambiguous === true && error.code === "order_outcome_unknown", "successful response without filled amounts cannot substitute the quote");
   assert.equal(posts, 1);
+  // Even plausible FAK fill amounts must belong to the order recorded before POST.
+  let preparedId;
+  const buy = () => venue.marketBuy({ side: "UP", sizeUsd: "5",
+    onPrepared: ({ orderId }) => { preparedId = orderId; } });
+  for (const replyId of [hash, undefined]) {
+    venue.client.postOrder = async () => ({ ok: true, status: 200,
+      json: { success: true, orderID: replyId, makingAmount: "3", takingAmount: "6" } });
+    await assert.rejects(buy, (err) => err.ambiguous && err.code === "order_outcome_unknown",
+      "wrong or missing FAK hash must leave reconciliation pending");
+  }
+  venue.client.postOrder = async () => ({ ok: true, status: 200,
+    json: { success: true, orderId: preparedId, makingAmount: "3", takingAmount: "6" } });
+  const partial = await buy();
+  assert.equal(partial.orderId, preparedId);
+  assert.equal(partial.sizeUsd, "3.000000");
+  assert.equal(partial.partial, true);
   console.log("Authoritative order evidence tests ok");
 }
 run().catch((error) => { console.error(error); process.exitCode = 1; });

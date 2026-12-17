@@ -1,14 +1,16 @@
-# Vespera 0.31.14 — resting order recovery
+# Vespera 0.31.15 — order verification and settlement
 
-## Changes since 0.31.13
+## Changes since 0.31.14
 
-- Recovery keeps the largest previously observed matched quantity for a resting order. A later zero or an incomplete set of trades cannot clear that evidence.
-- Telegram distinguishes an unavailable lookup from a confirmed outcome. Keep trading paused while the outcome is unknown.
-- The server upgrade checks Node.js and sudo up front, bounds its health probe and reports failed preflight as a failure.
+- A missing or mismatched ID on a journaled FAK response now leaves the signed order pending for reconciliation instead of booking an unrelated fill.
+- Resting fills are reconciled against signed collateral and confirmed trades, including partial fills and fills during cancellation.
+- Preserve settlement intent across restarts and show pending settlement checks in Telegram.
 
 ## Local verification
 
-- Node.js 22 on Linux: 64/64 test files passed. The Windows x64 NSIS installer was unpacked and checked against the patched sources. It is unsigned and has not been run on Windows.
+- Node.js 22 on Linux: 64/64 test files passed. Built the Windows x64 NSIS installer locally using Electron Builder and Wine. Extracted the installer and verified the architecture, package version and all 135 files in src against the packaged ASAR.
+- Unsigned Windows installer; not run on Windows. No macOS DMG built or verified on this Linux host.
+- SHA-256: `d56b0b648b91ecc851b29ada367cc9a5e6640b842637f0c981a37ccce440d5fe  Vespera-0.31.15-win-x64.exe`
 - In server mode, update the execution server separately; installing the desktop client alone does not update it.
 
 ## Limitations and operator acceptance

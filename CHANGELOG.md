@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.15 — 2026-12-17
+
+### Fixed
+
+- A missing or mismatched ID on a journaled FAK response now leaves the signed order pending for reconciliation instead of booking an unrelated fill.
+- Resting fills are reconciled against signed collateral and confirmed trades, including partial fills and fills during cancellation.
+- Preserve settlement intent across restarts and show pending settlement checks in Telegram.
+
 ## 0.31.14 — 2026-12-16
 
 ### Fixed
