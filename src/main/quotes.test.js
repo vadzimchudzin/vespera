@@ -598,14 +598,22 @@ async function payoutCase({ payout, side, settleClose, expectPnl, label }) {
     assert.deepStrictEqual(await resolver.resolvedOutcome("btc-updown-15m-1"), { resolved: true, outcome: "DOWN" });
     assert.deepStrictEqual(await resolver.resolvedOutcome("btc-updown-15m-1", { tokenId: "111", side: "UP" }), { resolved: true, outcome: "DOWN" });
     assert.deepStrictEqual(await resolver.resolvedOutcome("btc-updown-15m-1", { tokenId: "222", side: "UP" }), { resolved: false }, "same market must contain the held outcome token");
+    const autoResolved = new PolymarketAdapter({
+      client: { eventBySlug: async () => ({ ok: true, json: { markets: [{ closed: true, automaticallyResolved: true, outcomes: '["Up","Down"]', outcomePrices: '["0","1"]' }] } }) },
+    });
+    assert.deepStrictEqual(await autoResolved.resolvedOutcome("btc-updown-15m-1"), { resolved: true, outcome: "DOWN" }, "explicit automatic settlement plus exact binary prices confirms the result");
     const open = new PolymarketAdapter({
       client: { eventBySlug: async () => ({ ok: true, status: 200, json: { markets: [{ closed: false }] } }) },
     });
     assert.deepStrictEqual(await open.resolvedOutcome("x"), { resolved: false });
     for (const patch of [{ umaResolutionStatus: "proposed" }, { umaResolutionStatus: null }, { outcomePrices: '["0.01","0.99"]' }, { outcomePrices: '["0.5","0.5"]' }]) {
       const pending = new PolymarketAdapter({ client: { eventBySlug: async () => ({ ok: true, json: { markets: [{ closed: true, umaResolutionStatus: "resolved", outcomes: '["Up","Down"]', outcomePrices: '["0","1"]', ...patch }] } }) } });
-      assert.deepStrictEqual(await pending.resolvedOutcome("x"), { resolved: false }, "price and closure alone do not prove final resolution");
+      assert.deepStrictEqual(await pending.resolvedOutcome("x"), { resolved: false }, "invalid status or non-binary prices do not prove final resolution");
     }
+    const invalidAutoFlag = new PolymarketAdapter({
+      client: { eventBySlug: async () => ({ ok: true, json: { markets: [{ closed: true, automaticallyResolved: "true", outcomes: '["Up","Down"]', outcomePrices: '["0","1"]' }] } }) },
+    });
+    assert.deepStrictEqual(await invalidAutoFlag.resolvedOutcome("x"), { resolved: false }, "automatic settlement must be an explicit boolean");
   }
 
   // Derivation stores the credentials on the adapter.

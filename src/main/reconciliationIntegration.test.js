@@ -16,11 +16,14 @@ async function run(exchangeVersion = 2) {
   const key = "0x" + "11".repeat(32);
   const maker = new ethers.Wallet(key).address;
   let posts = 0;
+  const resolutionFields = exchangeVersion === 3
+    ? { automaticallyResolved: true }
+    : { umaResolutionStatus: "resolved" };
   const venue = new PolymarketAdapter({ privateKey: key, walletAddress: maker, apiKey: "test", apiSecret: "cw==", apiPassphrase: "test", client: {
     configure() {},
     async postOrder(signed) { posts += 1; seenHash = orderHash(signed.order, { exchangeVersion }); throw new Error("response_lost"); },
     async balanceAllowance() { return { ok: true, json: { balance: "100000000", allowances: { "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa": "100000000" } } }; },
-    async eventBySlug(slug) { return { ok: true, json: { markets: [{ slug, version: "v2", positionIds: ["123", "456"], clobTokenIds: '["789","999"]', outcomes: '["Up","Down"]', closed: true, umaResolutionStatus: "resolved", outcomePrices: '["0","1"]' }] } }; },
+    async eventBySlug(slug) { return { ok: true, json: { markets: [{ slug, version: "v2", positionIds: ["123", "456"], clobTokenIds: '["789","999"]', outcomes: '["Up","Down"]', closed: true, ...resolutionFields, outcomePrices: '["0","1"]' }] } }; },
     async getOrder(id) {
       assert.equal(id, seenHash);
       return { ok: true, json: { id, side: "BUY", status: "CANCELED", maker_address: maker, asset_id: "123", size_matched: "8", associate_trades: ["fill-one"] } };
