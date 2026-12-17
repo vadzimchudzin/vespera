@@ -14,7 +14,9 @@ series win/loss. Entries stop until finality, so a round that closes meanwhile m
 be skipped; once the final result is applied, a session that was trading starts
 again by itself through the ordinary Start with all of its checks. It does not
 after an explicit Stop, a series halt, another pause or a failed settlement:
-inspect the series and press Start then. See [financial reconciliation](docs/RECONCILIATION.md).
+inspect the series and press Start then. Gamma finality requires a closed market,
+exact binary prices and a match to the held token. Without a resolved UMA status,
+only a verified automatic Chainlink settlement with no UMA status or history qualifies. See [financial reconciliation](docs/RECONCILIATION.md).
 
 **Operations and secrets.** [Server operations](docs/OPERATIONS.md) provides
 preflight, offline backup, fenced isolated restore, monitor units and a TLS example.

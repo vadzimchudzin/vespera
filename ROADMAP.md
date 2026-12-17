@@ -109,8 +109,9 @@ receipts, внешней активности кошелька/позиции, �
 До автономной real-money эксплуатации:
 - авторитетная сверка order/fills после неизвестного POST;
 - операторский сценарий resolution с журналом и запретом дублей;
-- provisional/final settlement: Binance против результата Polymarket/Chainlink,
-  исправление серии и отчётов при mismatch;
+- provisional/final settlement: Binance против результата Polymarket/Chainlink;
+  для расчёта нужны закрытый рынок, точные цены 0/1, совпадение токена и
+  UMA `resolved` либо проверенный автоматический расчёт Chainlink без статуса и истории UMA;
 - fail-closed шифрование: исключить plaintext fallback, выбрать protected
   master key/OS store для headless, подготовить миграцию/rotation/backup;
 - проверить limits при actual fees/partial fills и внешней активности кошелька.

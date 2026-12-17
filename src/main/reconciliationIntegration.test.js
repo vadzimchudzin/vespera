@@ -9,7 +9,7 @@ const { PolymarketAdapter } = require("./brokers/polymarketAdapter");
 const { orderHash } = require("./brokers/orderSigner");
 const { ethers } = require("ethers");
 
-async function run(exchangeVersion = 2) {
+async function run(exchangeVersion = 2, automatic = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vespera-authority-"));
   let host;
   let seenHash;
@@ -20,7 +20,12 @@ async function run(exchangeVersion = 2) {
     configure() {},
     async postOrder(signed) { posts += 1; seenHash = orderHash(signed.order, { exchangeVersion }); throw new Error("response_lost"); },
     async balanceAllowance() { return { ok: true, json: { balance: "100000000", allowances: { "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa": "100000000" } } }; },
-    async eventBySlug(slug) { return { ok: true, json: { markets: [{ slug, version: "v2", positionIds: ["123", "456"], clobTokenIds: '["789","999"]', outcomes: '["Up","Down"]', closed: true, umaResolutionStatus: "resolved", outcomePrices: '["0","1"]' }] } }; },
+    async eventBySlug(slug) {
+      const resolution = automatic ? { automaticallyResolved: true, acceptingOrders: false, umaResolutionStatuses: "[]",
+        resolutionSource: "https://data.chain.link/streams/btc-usd-twap-60s-streams" } : { umaResolutionStatus: "resolved" };
+      return { ok: true, json: { slug, closed: true, markets: [{ slug, version: "v2", positionIds: ["123", "456"],
+        clobTokenIds: '["789","999"]', outcomes: '["Up","Down"]', closed: true, ...resolution, outcomePrices: '["0","1"]' }] } };
+    },
     async getOrder(id) {
       assert.equal(id, seenHash);
       return { ok: true, json: { id, side: "BUY", status: "CANCELED", maker_address: maker, asset_id: "123", size_matched: "8", associate_trades: ["fill-one"] } };
@@ -79,4 +84,4 @@ async function run(exchangeVersion = 2) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
-run().then(() => run(3)).catch((error) => { console.error(error); process.exitCode = 1; });
+run().then(() => run(3)).then(() => run(3, true)).catch((error) => { console.error(error); process.exitCode = 1; });

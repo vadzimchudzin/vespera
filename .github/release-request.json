@@ -1,6 +1,6 @@
 {
-  "version": "0.31.15",
-  "reason": "Verify signed FAK order identity, reconcile resting fills and preserve settlement intent",
-  "baselineCommit": "bd47dfc",
+  "version": "0.31.17",
+  "reason": "Require independent Chainlink round evidence for automatic settlement",
+  "baselineCommit": "0fbbad5",
   "attempt": 1
 }
