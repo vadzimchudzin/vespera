@@ -1,16 +1,14 @@
-# Vespera 0.31.15 — order verification and settlement
+# Vespera 0.31.16 — automatic Polymarket settlement
 
-## Changes since 0.31.14
+## Changes since 0.31.15
 
-- A missing or mismatched ID on a journaled FAK response now leaves the signed order pending for reconciliation instead of booking an unrelated fill.
-- Resting fills are reconciled against signed collateral and confirmed trades, including partial fills and fills during cancellation.
-- Preserve settlement intent across restarts and show pending settlement checks in Telegram.
+- Closed Polymarket rounds explicitly marked as automatically resolved no longer block the ladder when the UMA status is absent. Exact binary prices, recognized outcome labels and the existing token checks are still required.
 
 ## Local verification
 
-- Node.js 22 on Linux: 64/64 test files passed. Built the Windows x64 NSIS installer locally using Electron Builder and Wine. Extracted the installer and verified the architecture, package version and all 135 files in src against the packaged ASAR.
-- Unsigned Windows installer; not run on Windows. No macOS DMG built or verified on this Linux host.
-- SHA-256: `d56b0b648b91ecc851b29ada367cc9a5e6640b842637f0c981a37ccce440d5fe  Vespera-0.31.15-win-x64.exe`
+- Node.js 22 on Linux: 64/64 test files passed. Extracted the local NSIS installer and verified x64, version 0.31.16 and all 135 tracked source files against the packaged ASAR.
+- Local Windows build SHA-256 (CI builds may differ): `10405cdc584bbdcae1cb653991f803002fa50b5e07677ed1c35a720c94cf4b6f`.
+- Windows x64: unsigned installer. Installation on Windows and the macOS build have not been verified locally.
 - In server mode, update the execution server separately; installing the desktop client alone does not update it.
 
 ## Limitations and operator acceptance

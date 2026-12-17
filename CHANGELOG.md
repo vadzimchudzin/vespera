@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.16 — 2026-12-17
+
+### Fixed
+
+- Closed Polymarket rounds explicitly marked as automatically resolved no longer block the ladder when the UMA status is absent. Exact binary prices, recognized outcome labels and the existing token checks are still required.
+
 ## 0.31.15 — 2026-12-17
 
 ### Fixed
