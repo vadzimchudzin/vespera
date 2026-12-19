@@ -107,7 +107,18 @@ async function inspectFromTradeHistory(client, pending, prepared, now, expectedM
     cursor = next;
   }
   if (cursor !== null) return fail("trade_evidence_incomplete");
-  if (!found.size) return fail("order_fill_unproven");
+  if (!found.size) {
+    // The round is closed, pagination completed and no confirmed trade names the
+    // order, while no partial match was ever observed on it. The venue purges
+    // such an order from GET /data/order, so its absence here is affirmative
+    // evidence it never filled — the same history the fill path above trusts.
+    if ((expectedMatched == null || Number(expectedMatched) === 0) &&
+        Number(pending.observedMatched || 0) === 0) {
+      return { ok: true, kind: "canceled_unfilled", evidence: { orderId: prepared.orderId, maker: prepared.maker,
+        tokenId: prepared.tokenId, status: "CLOSED_ROUND_NO_TRADES", matched: 0, tradeIds: [], checkedAt: now } };
+    }
+    return fail("order_fill_unproven");
+  }
   const sums = tally([...found.values()], prepared);
   if (!sums.ok) return sums;
   if (expectedMatched != null && Math.abs(sums.shares - expectedMatched) > 1e-6) return fail("trade_evidence_incomplete");

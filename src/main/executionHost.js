@@ -303,14 +303,16 @@ class ExecutionHost {
       }
       case "resolvePendingOrder": return e.resolvePendingOrder(args[0] || {});
       case "reconcilePendingOrder": {
-        // One tap from Telegram: book the order only when the venue's confirmed trades prove the fill.
+        // One tap from Telegram: book the order only when the venue's confirmed trades prove
+        // the fill, or release it only when the venue proved it never filled.
         const pending = e.journal.pendingOrder();
         if (!pending) return { ok: false, reason: "no_pending_order" };
         const inspected = await e.inspectPendingOrder();
-        if (!inspected?.ok || !["filled", "sold"].includes(inspected.kind) || !inspected.evidence?.orderId) {
+        if (!inspected?.ok || !["filled", "sold", "canceled_unfilled"].includes(inspected.kind) || !inspected.evidence?.orderId) {
           return { ok: false, reason: inspected?.reason || inspected?.kind || "inspection_failed", clientOrderId: pending.clientOrderId };
         }
-        const resolved = await e.resolvePendingOrder({ clientOrderId: pending.clientOrderId, orderId: inspected.evidence.orderId, confirm: true });
+        const resolved = await e.resolvePendingOrder({ clientOrderId: pending.clientOrderId, orderId: inspected.evidence.orderId, confirm: true,
+          ...(inspected.kind === "canceled_unfilled" ? { expectedKind: "canceled_unfilled" } : {}) });
         // A round that closed long ago settles now instead of on the next candle.
         const roundBar = e.liveBet && (e.market?.bars || []).find((bar) => bar.closeTs === e.liveBet.roundCloseTs);
         if (resolved?.ok && roundBar) {

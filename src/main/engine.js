@@ -2017,7 +2017,7 @@ class Engine {
     const prepared = pending.prepared || pending.evidence;
     if (!prepared || !/^0x[a-f0-9]{64}$/i.test(orderId) || prepared.orderId !== orderId || e?.orderId !== orderId ||
         !e.maker || e.maker !== prepared.maker || !e.tokenId || e.tokenId !== prepared.tokenId ||
-        !["CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED"].includes(e.status) || e.matched !== 0 ||
+        !["CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "CLOSED_ROUND_NO_TRADES"].includes(e.status) || e.matched !== 0 ||
         !Array.isArray(e.tradeIds) || e.tradeIds.length || Number(pending.observedMatched || 0) > 0 || this.openBet()) {
       return { ok: false, reason: "invalid_zero_fill_evidence" };
     }

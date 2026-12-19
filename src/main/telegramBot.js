@@ -862,6 +862,11 @@ class TelegramBot {
       return this._panel(chatId, [title, note, result?.clientOrderId].filter(Boolean).join("\n"),
         [[button("Retry check", "check")]], editId);
     }
+    if (result?.ok && result?.kind === "canceled_unfilled") {
+      return this._panel(chatId, ru
+        ? "Polymarket подтвердил: ордер не был исполнен (в закрытом раунде нет сделок по нему). Блокировка снята. Нажмите «Обновить» и Start, чтобы возобновить торговлю."
+        : "Polymarket confirmed the order never filled (no trades in the closed round). The lock is released. Press Refresh and Start to resume trading.");
+    }
     const fill = result.fill || {};
     const shares = Number(fill.shares);
     const amount = Number(fill.sizeUsd);

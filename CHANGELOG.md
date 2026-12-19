@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.18 — 2026-12-19
+
+### Fixed
+
+- **An order whose outcome was lost and which never filled no longer pauses trading forever.** After a round closes, Polymarket purges the order from `GET /data/order`, so a venue CANCELED status can never be read again; with no confirmed trade naming the order the check answered `order_fill_unproven` on every tap — Telegram kept saying «⏳ Polymarket пока не подтвердил исполнение… повторите проверку позже», and «позже» could never succeed. A fully paged, confirmed trade history for the closed round's window with no trade naming the order and no previously observed match is now accepted as affirmative proof the order never filled (`CLOSED_ROUND_NO_TRADES`), because the order can no longer fill: **Check order** releases the unknown-order lock in one tap and asks for a Start. A venue-reported matched size or a previously observed partial match still refuses to guess.
+- Telegram reports the release in Russian and English: the lock is released, nothing was booked, no money moved.
+
 ## 0.31.15 — 2026-12-17
 
 ### Fixed

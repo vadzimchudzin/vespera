@@ -85,8 +85,24 @@ async function run() {
 
   // While the round is open an empty answer proves nothing: more fills may come.
   assert.equal((await inspectOrder(purged(), pending, maker, { now: closeTs - 1000 })).reason, "order_lookup_unavailable");
-  // No trade names the order: not proven filled (and not invented as a loss either).
-  assert.equal((await inspectOrder(purged({ pages: [[other]] }), pending, maker, { now: after })).reason, "order_fill_unproven");
+  // Closed round, complete history, no trade naming the order and no observed
+  // match: affirmative proof the order never filled — the lock can be released.
+  const zero = await inspectOrder(purged({ pages: [[other]] }), pending, maker, { now: after });
+  assert.equal(zero.ok, true, `closed round with zero trades must prove unfilled, got ${zero.reason}`);
+  assert.equal(zero.kind, "canceled_unfilled");
+  assert.equal(zero.evidence.status, "CLOSED_ROUND_NO_TRADES");
+  assert.equal(zero.evidence.matched, 0);
+  assert.deepEqual(zero.evidence.tradeIds, []);
+  assert.equal(zero.evidence.orderId, orderId);
+  assert.equal(zero.evidence.maker, maker);
+  // An observed match or a venue-reported size_matched stays unproven: a real fill may hide.
+  const observed = { ...pending, observedMatched: 2 };
+  assert.equal((await inspectOrder(purged({ pages: [[other]] }), observed, maker, { now: after })).reason, "order_fill_unproven");
+  const matchedVenue = { ...purged({ pages: [[other]] }), async getOrder() {
+    return { ok: true, json: { id: orderId, maker_address: maker, asset_id: up, side: "BUY",
+      status: "CANCELED", size_matched: "5", associate_trades: null } };
+  } };
+  assert.equal((await inspectOrder(matchedVenue, pending, maker, { now: after })).reason, "order_fill_unproven");
   // A fill that is not final yet, or a trade lookup that fails, keeps the order pending.
   assert.equal((await inspectOrder(purged({ pages: [[{ ...venueTrades[0], status: "MATCHED" }]] }), pending, maker, { now: after })).reason, "trade_not_final");
   const broken = { ...purged(), async listTrades() { return { ok: false, status: 500 }; } };
