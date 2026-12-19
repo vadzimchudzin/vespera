@@ -496,6 +496,40 @@ async function run() {
     assert.doesNotMatch(report, /hidden/);
   }
 
+  // A reset is bound to the server owner, actual exposure and one root tap.
+  let resets = 0;
+  uiHost.emergencyReset = async () => { resets++; return { ok: false, reason: "pending" }; };
+  Object.assign(snapshot, { running: true, autoResumePending: false, finalPending: null,
+    orderPending: true, pendingClientOrderId: "pending-a", liveBet: null });
+  await tap("action:menu");
+  assert.ok(!buttons().includes("action:reset"));
+  await tap("action:reset");
+  assert.equal(uiStore.read().confirmations.length, 0);
+  await tap("action:menu", "111");
+  const resetButton = latest().keyboard.flat().find(k => k.callback_data === "action:reset");
+  assert.equal(resetButton.style, "danger");
+  assert.match(resetButton.text, /Полный сброс/);
+  await tap("action:reset", "111");
+  assert.equal(latest().keyboard[0][0].style, "danger");
+  const stale = buttons()[0];
+  snapshot.pendingClientOrderId = "pending-b";
+  await tap(stale, "111");
+  assert.equal(resets, 0);
+  await tap("action:reset", "111");
+  const expired = buttons()[0];
+  clock += 61000;
+  await tap(expired, "111");
+  assert.equal(resets, 0);
+  await tap("action:reset", "111");
+  const confirmReset = buttons()[0];
+  await tap(confirmReset, "222");
+  assert.equal(resets, 0);
+  assert.match(await tap(confirmReset, "111"), /Лестница не сброшена/);
+  assert.equal(desired.at(-1), false);
+  assert.ok(buttons().includes("action:check"));
+  await tap(confirmReset, "111");
+  assert.equal(resets, 1);
+
   for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   console.log("telegram bot tests ok");
 }

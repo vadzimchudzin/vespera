@@ -193,6 +193,27 @@ async function run() {
     await host.telegramBot.processUpdate(message(4, "/start"));
     assert.equal(host.engine.running, false, "standby local bot cannot start a duplicate engine");
     assert.ok(!JSON.stringify(host.exportBundle()).includes(TOKEN));
+
+    // Exercise the root-only reset through the service's real serializer.
+    // No venue calls: the simulated live book has no exposure.
+    const e = service.host.engine;
+    e.mode = "auto";
+    e.settings.dryRun = false;
+    e.risk.onLoss(5);
+    e.running = true;
+    service.host.setTelegramDesiredRunning(true);
+    const rootTap = (update_id, data) => service.host.telegramBot.processUpdate({ update_id, callback_query: {
+      id: String(update_id), from: { id: 111 }, message: { chat: { id: 111, type: "private" } }, data,
+    } });
+    await rootTap(5, "action:reset");
+    const challenge = service.host.telegramStore.read().confirmations.at(-1);
+    assert.equal(challenge.action, "emergency_reset");
+    assert.ok(e.running && service.owner.desiredRunning);
+    await rootTap(6, "confirm:" + challenge.id);
+    assert.equal(service.owner.desiredRunning, false);
+    assert.equal(e.running, false);
+    assert.equal(e.risk.step, 1);
+    assert.match(service.host.telegramStore.read().outbox.at(-1).text, /Лестница сброшена/);
     assert.equal((await router.dispatch("telegramDisconnect")).ok, true);
     assert.equal((await router.dispatch("telegramStatus")).hasToken, false);
     assert.equal((await router.dispatch("telegramStatus")).adminId, null);

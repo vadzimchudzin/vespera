@@ -116,6 +116,36 @@ async function run() {
     e.dispose();
   }
 
+  // A cancel receipt can arrive before the first terminal CLOB view.
+  for (const outcome of ["zero", "late-fill", "missing"]) {
+    let cancels = 0, reads = 0, posts = 0;
+    const e = engine({
+      async marketBuy() { posts++; return { live: true, orderId: HASH, tokenId: "t1" }; },
+      async cancelOrder() { cancels++; return { ok: true }; },
+      async probeOrder() {
+        if (!cancels || ++reads === 1) return { ok: true, status: "LIVE", matched: 0 };
+        if (outcome === "missing") return { ok: true, status: "CANCELED", matched: 0, verifiedZero: false };
+        return { ok: true, status: "CANCELED", matched: outcome === "zero" ? 0 : 2, verifiedZero: outcome === "zero" };
+      },
+      async settleResting() { return { filled: true, shares: 2 }; },
+    });
+    e.journal.beginOrder({ clientOrderId: "delay", mode: "auto", side: "UP" });
+    const attempt = e._restingEntry({ params: { isActive: () => true }, round: { closeTs: Date.now() + 5000 },
+      clientOrderId: "delay", side: "UP" });
+    if (outcome === "late-fill") {
+      assert.equal((await attempt).shares, 2);
+      assert.equal(e.journal.pendingOrder().observedMatched, 2);
+    } else if (outcome === "zero") {
+      await assert.rejects(attempt, err => err.code === "resting_unfilled");
+    } else {
+      await assert.rejects(attempt, err => err.ambiguous === true);
+      assert.ok(e.journal.pendingOrder());
+      assert.equal(e.journal.entries.at(-1).type, "resting_unverified");
+    }
+    assert.deepEqual([posts, cancels, reads], [1, 1, outcome === "missing" ? 5 : 2]);
+    e.dispose();
+  }
+
   // The snapshot is what the panel reads: a field missing here silently resets the UI
   // to its default while the engine keeps the saved value.
   {
