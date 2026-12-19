@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.19 — 2026-12-19
+
+### Added
+
+- **A red Full reset (Полный сброс) Telegram button for the paired root administrator in real-money Auto.** One tap opens a single-use, 60-second confirmation bound to the owner, position, pending order and risk settings. Confirmed, it stops trading and auto-resume, withdraws a live Vespera order and verifies the outcome (a proven zero fill can now be released directly), then attempts one FAK sale of the position tracked by Vespera against current bids — never unrelated wallet holdings. Only a verified flat book resets the ladder; daily results and the journal survive. An unknown result, partial sale, insufficient liquidity or unfinished settlement keeps the ladder intact and reports what remains.
+- Inconclusive GTC cancel read-backs are retried without another POST; a resting order that cannot be verified is journaled as `resting_unverified` instead of pausing on a single stale read.
+- The snapshot exposes `pendingClientOrderId`, so panels can show which order is blocking.
+
 ## 0.31.18 — 2026-12-19
 
 ### Fixed
