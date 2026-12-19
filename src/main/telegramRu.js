@@ -59,6 +59,7 @@ function pause(reason) {
 function mode(value) { return value === "paper" ? "Пейпер" : value === "auto" ? "Авто" : value; }
 
 const EXACT = new Map(Object.entries({
+  "Full reset": "Полный сброс", "Stop and sell": "Остановить и продать",
   "Ladder": "Лестница", "Trades": "Сделки", "Retry check": "Проверить ещё раз",
   "Mode switch blocked. Check the current position and orders.": "Режим не изменён. Проверьте текущую позицию и ордера.",
   "Menu": "Меню", "Refresh status": "Обновить", "Refresh balance": "Обновить баланс",

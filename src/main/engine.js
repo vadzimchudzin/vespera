@@ -2738,8 +2738,18 @@ class Engine {
         // outcome: always read back the order and require terminal evidence.
         if (!cancelled.ok) this.emit("log", { level: "warn", message: `resting_cancel_failed: ${cancelled.reason}` });
       }
-      const probe = await this._probeResting(orderId, placed.tokenId);
-      remember(probe);
+      // A successful cancel can precede the final order view. Read again
+      // without another cancel or POST; a late match wins over a stale zero.
+      let probe;
+      for (let attempt = 1; ; attempt++) {
+        probe = await this._probeResting(orderId, placed.tokenId);
+        remember(probe);
+        if (observedMatched > 0 || this._restingClosedUnfilled(probe) ||
+            probe?.reason === "order_identity_mismatch" || attempt >= FILL_CHECK_ATTEMPTS ||
+            (closeTs && Date.now() + this.holdPollMs >= closeTs) || !params.isActive()) break;
+        await new Promise(resolve => setTimeout(resolve, this.holdPollMs));
+        if (!params.isActive()) break;
+      }
       if (observedMatched === 0 && this._restingClosedUnfilled(probe)) {
         this.journal.write({ type: "order_closed", orderId, filled: false });
         this.emit("log", { level: "info", message: "resting_unfilled: nothing matched inside the hold window" });
@@ -2748,6 +2758,9 @@ class Engine {
         throw err;
       }
       if (observedMatched === 0) {
+        this.journal.write({ type: "resting_unverified", clientOrderId,
+          status: probe?.status || null, reason: probe?.reason || "missing_terminal_zero",
+          matched: probe?.matched ?? null, verifiedZero: Boolean(probe?.verifiedZero) });
         throw new Error(probe?.reason || "resting_final_fill_unverified");
       }
       // A match can precede its confirmed trades. Retry reads only, under the
@@ -2955,6 +2968,7 @@ class Engine {
       pauseReason: this.pauseReason,
       settingsLocked: Boolean(this._opening || this.openBet() || this._testPositionActive() || this.journal.pendingOrder() || this.risk.consecutiveLosses > 0),
       orderPending: Boolean(this._opening || this.journal.pendingOrder()),
+      pendingClientOrderId: this.journal.pendingOrder()?.clientOrderId || null,
       finalPending: this.finalPending ? { ...this.finalPending, bet: this.finalPending.bet ? { ...this.finalPending.bet } : null } : null,
       testPositionActive: Boolean(this._testPositionActive()),
       lastConnect: this.lastConnect || null,

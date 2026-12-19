@@ -39,6 +39,22 @@ Real-money Start and New series require a short-lived, single-use confirmation.
 Stop is immediate and does not close an open position. An unknown order cannot be
 released on trust; New series never cancels a position or resets the daily result.
 
+## Full reset (Полный сброс)
+
+In real-money Auto on the server, the paired root administrator sees a red
+**Full reset** button in Menu, Status and pause alerts. The first tap opens a
+single-use, 60-second confirmation. A change of owner, position, pending order
+or risk settings invalidates it. The ordinary Stop button still never sells.
+
+**Stop and sell** disables entries and auto-resume, withdraws a live entry
+and verifies the outcome. It can release an explicitly verified zero fill.
+It attempts one FAK sale of the position tracked by Vespera against current
+bids, not unrelated holdings in the wallet. Execution price can change and
+losses are possible. An unknown result, partial sale, insufficient liquidity
+or unfinished settlement leaves the ladder intact. Check the order or the
+remaining position before a fresh confirmation. Only a flat, verified book
+returns to step one. Daily results and the journal survive. Restart manually.
+
 ## Панель на русском
 
 Язык берётся из настроек исполнителя. Начните с **/menu**, а не с **/start**:

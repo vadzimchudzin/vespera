@@ -28,6 +28,10 @@ Inspection calls authenticated `GET /data/order/{orderID}` and
 hash, terminal status, confirmed taker or maker trades and exact matched-size coverage.
 For GTC entries, verification uses the signed collateral (not rounded cents),
 limit and fee schedule. A fill can beat a cancellation or precede confirmation.
+If the first post-cancel read cannot yet prove a zero fill, the engine reads up to five
+times in total before round close, without repeating the POST or cancellation.
+A late match goes through normal trade verification. An inconclusive last
+read adds a `resting_unverified` diagnostic and retains the pending lock.
 After observing a match, the engine can check up to five times without another
 POST. Stop cancels further retries, not the pending lock.
 

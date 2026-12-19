@@ -260,6 +260,15 @@ class ExecutionHost {
     this.store.save(accepted);
   }
 
+  // Not exposed to the desktop command API or generic remote RPC.
+  async emergencyReset() {
+    if (this._activationRecoveryPending) {
+      this.engine.stop();
+      return { ok: false, reason: "execution_busy" };
+    }
+    return require("./emergencyReset").emergencyReset(this.engine);
+  }
+
   async call(method, args = []) {
     const e = this.engine;
     if (this._activationRecoveryPending && !["snapshot", "warmChart", "getSettings", "listSetups", "exportSetup", "stop", "inspectPendingOrder", "reconcileFinalSettlement"].includes(method)) {

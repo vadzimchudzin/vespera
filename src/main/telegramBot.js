@@ -20,7 +20,7 @@ function button(text, action) { return { text, callback_data: `action:${action}`
 function navigation() { return [button("Refresh status", "status"), button("Menu", "menu")]; }
 
 const ICONS = {
-  menu: "🏠", status: "🔄", balance: "💰", trades: "📊", ladder: "🪜", start: "▶️", stop: "⏹",
+  reset: "🛑", menu: "🏠", status: "🔄", balance: "💰", trades: "📊", ladder: "🪜", start: "▶️", stop: "⏹",
   check: "🔎", settlement: "🧾", strategy: "🎯", settings: "⚙️", new: "🔁", help: "❓", admin: "🔐",
 };
 
@@ -29,7 +29,7 @@ function decorate(keyboard) {
     const action = key.callback_data?.split(":");
     if (action?.[0] !== "action" || !Object.hasOwn(ICONS, action[1])) return key;
     const name = action[1];
-    const style = name === "stop" ? "danger" : name === "start" ? "success" :
+    const style = ["stop", "reset"].includes(name) ? "danger" : name === "start" ? "success" :
       ["check", "settlement", "status"].includes(name) ? "primary" : null;
     return { ...key, text: `${ICONS[name]} ${key.text}`, ...(style ? { style } : {}) };
   }));
@@ -479,11 +479,16 @@ class TelegramBot {
     return this.command ? this.command(method, args) : this.host.call(method, args);
   }
 
-  _riskFingerprint(state) {
+  _riskFingerprint(state, action) {
     const settings = state.settings || {};
     const fields = ["dryRun", "baseUsd", "maxSteps", "sizingMode", "fixedStakes", "maxStakeUsd", "maxSeriesLossUsd", "dailyLossLimitUsd", "maxEntryPrice", "minOpeningAtr", "minCrossTicks", "confirmCount", "fastPeriod", "slowPeriod", "maType", "strategyId", "symbol", "timeframe"];
     const values = Object.fromEntries(fields.map((key) => [key, settings[key] ?? state[key] ?? null]));
     values.mode = state.mode;
+    if (action === "emergency_reset") {
+      values.target = [state.running, state.orderPending, state.pendingClientOrderId,
+        state.liveBet?.clientOrderId, state.liveBet?.tokenId, state.liveBet?.shares,
+        settings.walletAddress, state.testPositionActive];
+    }
     values.pendingRound = state.finalPending ? [state.finalPending.clientOrderId, state.finalPending.createdAt] : null;
     values.autoResumePending = Boolean(state.autoResumePending);
     values.entryStyle = settings.entryStyle;
@@ -529,6 +534,11 @@ class TelegramBot {
     return rows;
   }
 
+  _resetRows(userId, state) {
+    return this._root(this._config()) === userId && this._ownerSnapshot().owner === "server" &&
+      state.mode === "auto" && state.settings?.dryRun === false ? [[button("Full reset", "reset")]] : [];
+  }
+
   _menuKeyboard(userId, state, code) {
     const rows = [...this._controls(state, code), [button("Refresh status", "status"), button("Balance", "balance")], bookButtons()];
     if (!state.running && !state.autoResumePending && !unresolved(state) && code !== "daily_limit") {
@@ -536,7 +546,7 @@ class TelegramBot {
     }
     rows.push([button("Strategy", "strategy"), button("Settings", "settings")]);
     rows.push([button("Help", "help"), ...(this._root(this._config()) === userId ? [button("Admin", "admin")] : [])]);
-    return rows;
+    return [...rows, ...this._resetRows(userId, state)];
   }
 
   _help(chatId) {
@@ -677,7 +687,7 @@ class TelegramBot {
       await this._adminCommand(action === "approve" ? "/approve" : "/deny", [target], chatId, config);
       return;
     }
-    const actionMatch = /^action:(menu|help|status|balance|ladder|trades|start|stop|new|check|settlement|strategy|settings|admin|requests|users)$/.exec(data);
+    const actionMatch = /^action:(menu|help|status|balance|ladder|trades|start|stop|reset|new|check|settlement|strategy|settings|admin|requests|users)$/.exec(data);
     if (actionMatch) {
       const action = actionMatch[1];
       if (["admin", "requests", "users"].includes(action) && root !== userId) return this._reply(chatId, "Only the root administrator can manage access.");
@@ -692,6 +702,15 @@ class TelegramBot {
       if (action === "help") return this._help(chatId);
       if (action === "start") return this._start(chatId, userId);
       if (action === "stop") return this._stop(chatId);
+      if (action === "reset") {
+        if (root !== userId || this._ownerSnapshot().owner !== "server") return;
+        const state = await this._call("snapshot");
+        if (!this._resetRows(userId, state).length) return;
+        const text = this._russian()
+          ? "Остановить торговлю и автозапуск, отменить ордер Vespera и продать позицию бота по рыночным ценам? Возможен убыток. Лестница сбросится только после сверки. Подтвердите за 60 секунд."
+          : "Stop trading and auto-resume, cancel Vespera’s order and sell its position at market prices? Losses are possible. The ladder resets only after verification. Confirm within 60 seconds.";
+        return this._confirm(chatId, userId, state, "emergency_reset", text, "Stop and sell");
+      }
       if (action === "new") return this._newSeries(chatId, userId);
       if (action === "settlement") return this._checkSettlement(chatId);
       if (action === "check") {
@@ -722,7 +741,14 @@ class TelegramBot {
       const currentOwner = this._ownerSnapshot();
       if (row.owner !== owner.owner || row.ownerEpoch !== owner.epoch || row.ownerActive !== owner.active ||
           currentOwner.owner !== owner.owner || currentOwner.epoch !== owner.epoch || currentOwner.active !== owner.active ||
-          row.fingerprint !== this._riskFingerprint(snapshot)) return;
+          row.fingerprint !== this._riskFingerprint(snapshot, row.action)) return;
+      if (row.action === "emergency_reset") {
+        if (this._root(state) !== userId || owner.owner !== "server" ||
+            snapshot.mode !== "auto" || snapshot.settings?.dryRun !== false) return;
+        confirmation = row;
+        state.confirmations = []; // also invalidate any outstanding LIVE start
+        return;
+      }
       if (snapshot.running || snapshot.autoResumePending) return;
       if (row.action === "live_start") {
         if (snapshot.mode !== "auto" || snapshot.settings?.dryRun !== false || blockedSeries(snapshot)) return;
@@ -779,7 +805,7 @@ class TelegramBot {
       `Snapshot: ${new Date(this.now()).toISOString().slice(0, 19).replace("T", " ")} UTC`,
     ];
     const rows = page === "menu" ? this._menuKeyboard(chatId, state, code) : [
-      ...this._controls(state, code), bookButtons(), [button("Balance", "balance")], navigation(),
+      ...this._controls(state, code), bookButtons(), [button("Balance", "balance")], ...this._resetRows(chatId, state), navigation(),
     ];
     return this._reply(chatId, lines.join("\n"), rows, editId);
   }
@@ -791,10 +817,10 @@ class TelegramBot {
       config.confirmations = config.confirmations.filter((row) =>
         row.expiresAt > this.now() && (row.userId !== userId || row.action !== action)).slice(-19);
       config.confirmations.push({ id, userId, action, expiresAt: this.now() + CONFIRMATION_TTL_MS,
-        owner: owner.owner, ownerEpoch: owner.epoch, ownerActive: owner.active, fingerprint: this._riskFingerprint(state) });
+        owner: owner.owner, ownerEpoch: owner.epoch, ownerActive: owner.active, fingerprint: this._riskFingerprint(state, action) });
     });
     return this._reply(chatId, text, [
-      [{ text: label, callback_data: `confirm:${id}`, style: action === "live_start" ? "danger" : "primary" }],
+      [{ text: label, callback_data: `confirm:${id}`, style: ["live_start", "emergency_reset"].includes(action) ? "danger" : "primary" }],
       [{ text: "Cancel", callback_data: `cancel:${id}` }],
     ]);
   }
@@ -941,9 +967,42 @@ class TelegramBot {
     } catch (error) { return this._panel(chatId, `Settings unchanged: ${error.code || "invalid_settings"}${error.field ? ` (${error.field})` : ""}.`); }
   }
 
+  async _emergencyReset(chatId) {
+    const ru = this._russian();
+    let result;
+    try {
+      try { this.host.setTelegramDesiredRunning(false); }
+      catch (error) {
+        // Even a failed persistence write must inhibit new signals.
+        await this._call("stop");
+        throw error;
+      }
+      result = await this.host.emergencyReset();
+    } catch {
+      return this._panel(chatId, ru ? "Сброс не подтверждён. Проверьте статус и сделки в Polymarket."
+        : "Reset not confirmed. Check status and Polymarket trades.");
+    }
+    if (result?.ok) return this._panel(chatId, ru
+      ? "Торговля остановлена. Открытых позиций Vespera нет. Лестница сброшена, дневной результат сохранён."
+      : "Trading stopped. No open Vespera position. Ladder reset; daily result preserved.");
+    const reasons = {
+      pending: ["Исход ордера не подтверждён. Не повторяйте ордер.", "Order unverified. Do not resubmit."],
+      partial: ["Продана только часть позиции. Остаток открыт.", "Partial sale. The remainder is still open."],
+      sale_failed: ["Продажа не подтверждена. Проверьте позицию в Polymarket.", "Sale not confirmed. Check the position on Polymarket."],
+      settlement: ["Раунд завершён. Проверьте расчёт.", "Round closed. Check settlement."],
+      execution_busy: ["Операция ещё не завершена. Обновите статус.", "Operation unfinished. Refresh status."],
+    };
+    const reason = reasons[result?.reason] || reasons.execution_busy;
+    const rows = result?.reason === "pending" ? [[button("Check order", "check")]]
+      : result?.reason === "settlement" ? [[button("Check settlement", "settlement")]] : [];
+    return this._panel(chatId, (ru ? "Торговля остановлена. Лестница не сброшена. " :
+      "Trading stopped. Ladder not reset. ") + reason[ru ? 0 : 1], rows);
+  }
+
   async _control(chatId, action) {
     if (!this._requireServer()) return this._serverOnly(chatId);
     try {
+      if (action === "emergency_reset") return this._emergencyReset(chatId);
       if (action === "paper_start" || action === "live_start") {
         const result = await this._call("start", [{ confirmLive: action === "live_start" }]);
         if (result?.ok) {
@@ -1009,7 +1068,10 @@ class TelegramBot {
       const setup = payload.setup;
       text += `\nSetup: ${String(setup.name || "Custom").slice(0, 80)}${setup.version != null ? ` · v${setup.version}` : ""}${setup.modified ? " · modified" : ""} · ${String(setup.fingerprint || "").slice(0, 12)}`;
     }
-    if (text) for (const recipient of recipients) this._reply(recipient, text, keyboard);
+    if (text) for (const recipient of recipients) {
+      const reset = event.type === "status" && event.state ? this._resetRows(recipient, event.state) : [];
+      this._reply(recipient, text, reset.length ? [...(keyboard || []), ...reset] : keyboard);
+    }
   }
 
   notifyDesktop(connected) {
