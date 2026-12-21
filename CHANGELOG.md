@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.20 — 2026-12-21
+
+### Fixed
+
+- **A finished round on a v2 Polymarket market could never be settled.** `resolvedOutcome` waited for Gamma's `umaResolutionStatus == "resolved"`, a field v2 markets do not carry (they report `resolutionStatus`). The final-settlement poll always failed with `polymarket_outcome_unavailable`, paused the engine in `waiting_settlement`, stopped new setups from being placed and made Full reset refuse with `settlement`. A v2 market with no `umaResolutionStatus` is now settled from its own `resolutionStatus == "resolved"`; it still requires a closed market and exact 1/0 outcome prices, and any other status still counts as unresolved.
+
 ## 0.31.19 — 2026-12-19
 
 ### Added

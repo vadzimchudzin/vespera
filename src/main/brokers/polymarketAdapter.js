@@ -1029,7 +1029,9 @@ class PolymarketAdapter {
       const round = normalizeRound(res.json, slug);
       if (!bet.tokenId || !round?.tokens[bet.side] || round.tokens[bet.side] !== String(bet.tokenId) || (market.slug && market.slug !== slug)) return { resolved: false };
     }
-    if (market.closed !== true || market.umaResolutionStatus !== "resolved") return { resolved: false };
+    const finalStatus = market.version === "v2" && market.umaResolutionStatus === undefined
+      ? market.resolutionStatus : market.umaResolutionStatus;
+    if (market.closed !== true || finalStatus !== "resolved") return { resolved: false };
     const outcomes = parseList(market.outcomes).map((o) => String(o).toLowerCase());
     const prices = parseList(market.outcomePrices).map(Number);
     if (prices.length !== 2 || outcomes.length !== 2 || prices.filter((p) => p === 1).length !== 1 || prices.filter((p) => p === 0).length !== 1) return { resolved: false };
