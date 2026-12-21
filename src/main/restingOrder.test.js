@@ -116,6 +116,47 @@ async function run() {
     e.dispose();
   }
 
+  // The production case: the venue reports MATCHED without trades while the round is open and
+  // purges the order at the close; the real evidence path then books it from the trade history.
+  {
+    const privateKey = "0x" + "11".repeat(32);
+    const maker = addressFromPrivateKey(privateKey);
+    let id, closeTs = 0, cancels = 0, pages = 0;
+    const venue = new PolymarketAdapter({ privateKey, walletAddress: maker, slippage: 0,
+      apiKey: "test", apiSecret: "cw==", apiPassphrase: "test", client: {
+        configure() {},
+        async postOrder({ order }) { id = orderHash(order); return { ok: true, status: 200, json: { success: true, orderID: id, status: "matched" } }; },
+        async cancelOrder() { cancels++; return { ok: false, status: 400 }; },
+        async getOrder() {
+          if (Date.now() >= closeTs) return { ok: true, json: null };
+          return { ok: true, json: { id, maker_address: maker, asset_id: "123", side: "BUY", original_size: "6.84",
+            status: "MATCHED", size_matched: "6.84", associate_trades: [] } };
+        },
+        async getTrade() { throw new Error("no trade id is known before the close"); },
+        async listTrades() {
+          pages++;
+          return { ok: true, json: { next_cursor: "LTE=", data: [{ id: "trade", trader_side: "TAKER", taker_order_id: id,
+            status: "CONFIRMED", asset_id: "123", side: "BUY", fee_rate_bps: "700", price: "0.73", size: "6.84" }] } };
+        },
+      } });
+    venue.getBalance = async () => 100;
+    venue.getQuote = async () => ({ ok: true, price: 0.73, tokenId: "123", minOrderSize: 5, tickSize: 0.01,
+      feeRate: 0.07, feeExponent: 1, side: "UP", slug: "fixture", asks: [{ price: "0.73", size: "100" }] });
+    const e = new Engine({ userDataDir: dir(), holdPollMs: 1, live: venue,
+      market: { bars: [], on() {}, start() {}, stop() {} },
+      settings: { mode: "auto", dryRun: false, baseUsd: "5.00", entryStyle: "limit", maxEntryPrice: 0.73 } });
+    e.running = true;
+    closeTs = Date.now() + 400;
+    await e._openFromSignal(signal, { ...bar, openTs: closeTs - 1800000, closeTs: closeTs - 900000 });
+    assert.equal(cancels, 0, "a matched order is not cancelled");
+    assert.equal(pages, 1, "the trade history is read once, after the close");
+    assert.equal(e.liveBet?.sizeUsd, "4.993200", `the exact confirmed amount is booked (pause: ${e.pauseReason})`);
+    assert.equal(e.journal.pendingOrder(), null);
+    assert.equal(e.running, true, "trading goes on without a manual Check order");
+    assert.ok(e.journal.entries.some((x) => x.type === "order_sent" && x.orderStatus === "CLOSED_ROUND"));
+    e.dispose();
+  }
+
   // A cancel receipt can arrive before the first terminal CLOB view.
   for (const outcome of ["zero", "late-fill", "missing"]) {
     let cancels = 0, reads = 0, posts = 0;
@@ -255,6 +296,56 @@ async function run() {
     assert.ok(/order_outcome_unknown/.test(String(e.pauseReason)), e.pauseReason);
     assert.ok(e.journal.pendingOrder(), "the order stays pending until it is reconciled");
     assert.ok(!e.journal.entries.some((x) => x.type === "venue_failure"), "an unknown outcome is not 'Polymarket unavailable'");
+  }
+
+  // A matched order whose trades the venue hides until the round closes is booked at the close, not paused.
+  {
+    let reads = 0, closeTs = 0;
+    const e = engine({
+      async probeOrder() { return { ok: true, status: "MATCHED", matched: 10, size: 10 }; },
+      async cancelOrder() { throw new Error("a matched order is never cancelled"); },
+      async settleResting() {
+        reads += 1;
+        if (Date.now() < closeTs) throw Object.assign(new Error("order_outcome_unknown: order_fill_unproven"), { code: "order_outcome_unknown", reason: "order_fill_unproven", ambiguous: true });
+        return { side: "UP", orderId: HASH, sizeUsd: "5.000000", shares: 10, price: 0.5, entryPrice: 0.5, payout: 2, feeUsd: "0.00000", filled: true, partial: false, orderStatus: "CLOSED_ROUND" };
+      },
+    });
+    e.running = true;
+    closeTs = Date.now() + 300;
+    await e._openFromSignal(signal, { ...bar, openTs: closeTs - 1800000, closeTs: closeTs - 900000 });
+    assert.ok(Date.now() >= closeTs, "the proof is read after the round closed");
+    assert.strictEqual(reads, 6, "five quick reads, then one read at the close instead of polling the venue");
+    assert.strictEqual(bets(e).length, 1, `the fill is booked (pause: ${e.pauseReason})`);
+    assert.strictEqual(e.running, true, "a fill proven at the close does not pause the session");
+    assert.ok(!e.journal.pendingOrder(), "nothing is left unresolved");
+    assert.ok(e.journal.entries.some((x) => x.type === "resting_fill_awaiting_close" && x.matched === 10));
+    assert.ok(!e.journal.entries.some((x) => x.type === "order_error"));
+    e.dispose();
+  }
+
+  // Proof that never arrives still pauses for a check once the grace after the close has passed.
+  {
+    const e = new Engine({
+      userDataDir: dir(), holdPollMs: 1, restingProofGraceMs: 50,
+      settings: { mode: "auto", dryRun: false, baseUsd: "5.00", maxSteps: 6, entryStyle: "limit", holdSeconds: 5 },
+      market: { bars: [], on() {}, start() {}, stop() {} },
+      live: {
+        hasPrivateKey() { return true; },
+        async getQuote() { return { ok: true, price: 0.5, minOrderSize: 5, asks: [{ price: "0.5", size: "100" }] }; },
+        async marketBuy(p) { return { ok: true, live: true, resting: true, orderId: HASH, sizeUsd: p.sizeUsd, shares: 10, limitPrice: 0.5, price: 0.5, tokenId: "t1", slug: "s1" }; },
+        async probeOrder() { return { ok: true, status: "MATCHED", matched: 10, size: 10 }; },
+        async settleResting() { throw Object.assign(new Error("order_outcome_unknown: order_fill_unproven"), { code: "order_outcome_unknown", reason: "order_fill_unproven", ambiguous: true }); },
+      },
+    });
+    e.running = true;
+    const closeTs = Date.now() + 100;
+    await e._openFromSignal(signal, { ...bar, openTs: closeTs - 1800000, closeTs: closeTs - 900000 });
+    assert.ok(Date.now() >= closeTs + 40, "reads continue past the close before giving up");
+    assert.strictEqual(e.running, false);
+    assert.ok(/order_outcome_unknown/.test(String(e.pauseReason)), e.pauseReason);
+    assert.ok(e.journal.pendingOrder(), "an unproven fill stays locked for Check order");
+    assert.strictEqual(bets(e).length, 0, "nothing is booked without proof");
+    e.dispose();
   }
 
   // Cancellation alone does not show how many shares matched before it.

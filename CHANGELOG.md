@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.21 — 2026-12-21
+
+### Fixed
+
+- **Every filled limit entry paused trading with `order_outcome_unknown: order_fill_unproven`.** While a round is open Polymarket reports a matched resting order as `MATCHED` without its trades, so the fill could not be proven in the five quick reads after the match; the session paused, the ladder stopped and each fill needed a manual **Check order** after the round (2026-12-16, 12-19 and 12-21 on the production server). A matched order whose only missing proof is its trades now stays under the same pending lock until the round closes and is then booked from the round's confirmed trade history — the evidence Check order already used — for up to two minutes after the close. Nothing is sent or cancelled again, nothing is booked without confirmed trades, and proof that still does not arrive pauses for Check order as before. The wait is journaled as `resting_fill_awaiting_close`.
+
 ## 0.31.20 — 2026-12-21
 
 ### Fixed

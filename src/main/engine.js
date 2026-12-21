@@ -50,6 +50,10 @@ const HOLD_POLL_MS = 2000;
 const FILL_CHECK_ATTEMPTS = 5;
 const RESTING_CANCELED = /^(?:CANCELED|CANCELLED|CANCELED_MARKET_RESOLVED|EXPIRED)$/;
 const ROUND_CLOSE_MARGIN_MS = 10000;
+// A matched resting order is proven from the round's trade history once the round has closed.
+const RESTING_PROOF_GRACE_MS = 120000;
+const RESTING_PROOF_RETRY = ["trade_not_final", "order_fill_unproven", "order_not_terminal", "trade_lookup_unavailable",
+  "order_lookup_unavailable", "trade_evidence_incomplete"];
 const FINAL_RECONCILE_ATTEMPTS = 120;
 const FINAL_RECONCILE_DELAY_MS = 30_000;
 // The wallet balance shown to a person who is looking at the state: how long a reading counts as current, and how long
@@ -67,7 +71,7 @@ function maxEntryPriceOf(value) {
 }
 
 class Engine {
-  constructor({ userDataDir, settings, market, live, holdPollMs } = {}) {
+  constructor({ userDataDir, settings, market, live, holdPollMs, restingProofGraceMs } = {}) {
     this.userDataDir = userDataDir;
     this.settings = normalizeSettings({ ...DEFAULTS, ...(settings || {}) }, {}, { strict: false });
     this.running = false;
@@ -145,6 +149,7 @@ class Engine {
     this.fundingSkips = 0;
     // Poll cadence for a resting entry; tests shrink it, the app uses HOLD_POLL_MS.
     this.holdPollMs = Number(holdPollMs) > 0 ? Number(holdPollMs) : HOLD_POLL_MS;
+    this.restingProofGraceMs = Number(restingProofGraceMs) >= 0 && restingProofGraceMs != null ? Number(restingProofGraceMs) : RESTING_PROOF_GRACE_MS;
     this._healthTimer = null;
     this._healthBusy = false;
     this._opening = false;
@@ -2765,18 +2770,28 @@ class Engine {
       }
       // A match can precede its confirmed trades. Retry reads only, under the
       // original pending lock; never submit again or extend the hold window.
+      // The venue often shows no trades on a matched order until its round has
+      // closed, so an unproven fill waits for the close and is then proven from
+      // the round's trade history instead of pausing for a manual Check order.
+      let awaitClose = false;
       let settled;
       for (let attempt = 1; ; attempt++) {
         try {
           settled = await this.live.settleResting({ orderId, pending: this.journal.pendingOrder() });
           break;
         } catch (err) {
-          if (!["trade_not_final", "order_fill_unproven", "order_not_terminal", "trade_lookup_unavailable",
-            "order_lookup_unavailable", "trade_evidence_incomplete"].includes(err.reason) ||
-              attempt >= FILL_CHECK_ATTEMPTS || (closeTs && Date.now() + this.holdPollMs >= closeTs) ||
-              !params.isActive()) throw err;
-          await new Promise((resolve) => setTimeout(resolve, this.holdPollMs));
-          if (!params.isActive()) throw err;
+          if (!RESTING_PROOF_RETRY.includes(err.reason) || !params.isActive()) throw err;
+          if (!awaitClose && (attempt >= FILL_CHECK_ATTEMPTS || (closeTs && Date.now() + this.holdPollMs >= closeTs))) {
+            if (!closeTs || err.reason !== "order_fill_unproven") throw err;
+            awaitClose = true;
+            this.journal.write({ type: "resting_fill_awaiting_close", clientOrderId, orderId, matched: observedMatched });
+            this.emit("log", { level: "warn", message: `resting_fill_awaiting_close: ${observedMatched} shares matched, the fill is proven from trade history when the round closes` });
+          }
+          if (awaitClose && Date.now() + this.holdPollMs >= closeTs + this.restingProofGraceMs) throw err;
+          do {
+            await new Promise((resolve) => setTimeout(resolve, this.holdPollMs));
+            if (!params.isActive()) throw err;
+          } while (awaitClose && Date.now() < closeTs);
         }
       }
       if (!settled?.filled) throw new Error("resting_trade_evidence_missing");
