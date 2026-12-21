@@ -49,10 +49,15 @@ function tally(trades, prepared) {
       const price = Number(leg.price);
       if (!positive(leg.size) || !positive(leg.price) || price >= 1 || price > Number(prepared.limitPrice) + PRICE_EPS) return fail("trade_amount_invalid");
       if (leg.feeBps == null || leg.feeBps === "" || !Number.isFinite(Number(leg.feeBps)) || Number(leg.feeBps) < 0) return fail("order_fee_unproven");
-      const rate = Number(leg.feeBps) / 10000;
+      const reported = Number(leg.feeBps) / 10000;
       // Takers pay the market's schedule saved with the order; a maker fill carries
       // the venue's maker rate (zero on crypto rounds) and is booked as reported.
-      if (leg.taker && (!Number.isFinite(Number(prepared.feeRate)) || Math.abs(rate - Number(prepared.feeRate)) > 1e-8)) return fail("order_fee_schedule_mismatch");
+      // The venue's taker rows carry fee_rate_bps "0" while the schedule is charged on
+      // top of the notional (checked on-chain), so a zero is booked at the saved
+      // schedule; a positive rate that differs from it is still refused.
+      const scheduled = Number(prepared.feeRate);
+      if (leg.taker && (!Number.isFinite(scheduled) || scheduled < 0 || (reported > 0 && Math.abs(reported - scheduled) > 1e-8))) return fail("order_fee_schedule_mismatch");
+      const rate = leg.taker ? scheduled : reported;
       shares += size;
       spent += size * price;
       fee += rate > 0 ? takerFee(size, price, { rate, exponent }) : 0;

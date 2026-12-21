@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.22 — 2026-12-21
+
+### Fixed
+
+- **A limit entry that crossed the book and filled as taker could never be booked: Check order answered `order_fee_schedule_mismatch`.** Polymarket's trade rows carry `fee_rate_bps: "0"` for a taker while the market's fee schedule is charged on top of the notional — for the order of 2026-12-21 07:20 UTC, 2.056845 USDC left the wallet on-chain for 5.25 shares at 0.38 (1.995 + 0.061845 at the saved 0.05 schedule). The reported zero was compared with the saved schedule and refused, which kept the order pending and blocked Start. A taker leg reported with a zero rate is now booked with the fee of the schedule saved with the order; a positive reported rate that differs from the schedule, a missing rate or a missing saved schedule is still refused.
+
 ## 0.31.21 — 2026-12-21
 
 ### Fixed
