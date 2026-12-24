@@ -2733,25 +2733,62 @@ class Engine {
         if (typeof params.isActive === "function" && !params.isActive()) break;
         if (Date.now() >= deadline) break;
       }
+      let heldOpen = false;
       if (!terminal) {
-        const cancelled = await this.live.cancelOrder(orderId);
-        this.journal.write({
-          type: "order_cancel", orderId, ok: Boolean(cancelled.ok),
-          reason: cancelled.ok ? "hold_window_closed" : cancelled.reason,
-        });
-        // A fill can beat the cancellation. The receipt alone proves neither
-        // outcome: always read back the order and require terminal evidence.
-        if (!cancelled.ok) this.emit("log", { level: "warn", message: `resting_cancel_failed: ${cancelled.reason}` });
+        const stopped = () => typeof params.isActive === "function" && !params.isActive();
+        const holdable = observedMatched === 0 && closeTs && Date.now() < closeTs;
+        if (holdable && !stopped()) {
+          // An unfilled resting limit is still the price we chose. Keep it on the
+          // book until the round closes instead of withdrawing it: the market may
+          // still fill it, and at the close the venue cancels the order itself.
+          // A late fill is booked from the round's trade history at the close; a
+          // zero is proven from the venue's terminal view or the closed round's
+          // trade history.
+          this.journal.write({ type: "order_hold", orderId, clientOrderId, reason: "unfilled_kept_until_round_close" });
+          this.emit("log", { level: "info", message: "resting_hold: no fill yet — keeping the order until the round closes" });
+          heldOpen = true;
+          for (;;) {
+            await new Promise(resolve => setTimeout(resolve, this.holdPollMs));
+            const probe = await this._probeResting(orderId, placed.tokenId);
+            if (probe?.ok) {
+              remember(probe);
+              if (RESTING_CANCELED.test(probe.status) || (probe.size && probe.matched >= probe.size - 1e-6)) {
+                terminal = true;
+                break;
+              }
+            }
+            if (stopped()) break;
+            if (closeTs && Date.now() >= closeTs) break;
+          }
+        }
+        if (!terminal && (stopped() || observedMatched > 0 || !holdable)) {
+          // The session was stopped, a partial match leaves a remainder to withdraw,
+          // or there is no round close to wait for: cancel and read back.
+          const cancelled = await this.live.cancelOrder(orderId);
+          this.journal.write({
+            type: "order_cancel", orderId, ok: Boolean(cancelled.ok),
+            reason: cancelled.ok ? "hold_window_closed" : cancelled.reason,
+          });
+          // A fill can beat the cancellation. The receipt alone proves neither
+          // outcome: always read back the order and require terminal evidence.
+          if (!cancelled.ok) this.emit("log", { level: "warn", message: `resting_cancel_failed: ${cancelled.reason}` });
+        }
       }
       // A successful cancel can precede the final order view. Read again
       // without another cancel or POST; a late match wins over a stale zero.
+      // An order held to the round's close gets its zero proven after the close
+      // (the venue marks the order canceled when the market resolves) — within
+      // the same grace the fill path uses.
       let probe;
       for (let attempt = 1; ; attempt++) {
         probe = await this._probeResting(orderId, placed.tokenId);
         remember(probe);
         if (observedMatched > 0 || this._restingClosedUnfilled(probe) ||
-            probe?.reason === "order_identity_mismatch" || attempt >= FILL_CHECK_ATTEMPTS ||
-            (closeTs && Date.now() + this.holdPollMs >= closeTs) || !params.isActive()) break;
+            probe?.reason === "order_identity_mismatch" || !params.isActive()) break;
+        if (heldOpen && observedMatched === 0 && closeTs) {
+          if (Date.now() >= closeTs + this.restingProofGraceMs) break;
+        } else if (attempt >= FILL_CHECK_ATTEMPTS ||
+            (closeTs && Date.now() + this.holdPollMs >= closeTs)) break;
         await new Promise(resolve => setTimeout(resolve, this.holdPollMs));
         if (!params.isActive()) break;
       }
@@ -2763,6 +2800,19 @@ class Engine {
         throw err;
       }
       if (observedMatched === 0) {
+        if (heldOpen) {
+          // The round has closed with the order still unproven: the venue purges it
+          // from GET /data/order. Prove the zero from the closed round's trade
+          // history instead of pausing for a manual Check order.
+          const proof = await this.inspectPendingOrder().catch(() => null);
+          if (proof?.ok && proof.kind === "canceled_unfilled") {
+            this.journal.write({ type: "order_closed", orderId, filled: false });
+            this.emit("log", { level: "info", message: "resting_unfilled: no fill through the whole round — proven from the trade history after the close" });
+            const err = new Error("resting_unfilled");
+            err.code = "resting_unfilled";
+            throw err;
+          }
+        }
         this.journal.write({ type: "resting_unverified", clientOrderId,
           status: probe?.status || null, reason: probe?.reason || "missing_terminal_zero",
           matched: probe?.matched ?? null, verifiedZero: Boolean(probe?.verifiedZero) });

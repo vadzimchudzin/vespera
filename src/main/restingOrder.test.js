@@ -73,7 +73,10 @@ async function run() {
         async getOrder() {
           probes++;
           if (scenario === "cancel-race" && !cancels) return { ok: true, json: { id, maker_address: maker,
-            asset_id: "123", side: "BUY", original_size: "6.84", status: "LIVE", size_matched: "0" } };
+            asset_id: "123", side: "BUY", original_size: "6.84", status: "LIVE", size_matched: "2" } };
+          if (scenario === "cancel-race" && probes > 1) return { ok: true, json: { id, maker_address: maker,
+            asset_id: "123", side: "BUY", original_size: "6.84", status: "MATCHED", size_matched: "6.84",
+            associate_trades: ["trade"] } };
           return { ok: true, json: { id, maker_address: maker, asset_id: "123", side: "BUY",
             original_size: "6.84", status: canceled ? "CANCELED_MARKET_RESOLVED" : "MATCHED",
             size_matched: canceled ? "0" : scenario === "stale" && probes > 1 ? "5" : "6.84",
@@ -157,21 +160,32 @@ async function run() {
     e.dispose();
   }
 
-  // A cancel receipt can arrive before the first terminal CLOB view.
+  // The venue cancels the order at the round's close: a zero is proven from that
+  // view, a late fill is booked from it, and an unproven zero still locks the order.
   for (const outcome of ["zero", "late-fill", "missing"]) {
-    let cancels = 0, reads = 0, posts = 0;
-    const e = engine({
-      async marketBuy() { posts++; return { live: true, orderId: HASH, tokenId: "t1" }; },
-      async cancelOrder() { cancels++; return { ok: true }; },
-      async probeOrder() {
-        if (!cancels || ++reads === 1) return { ok: true, status: "LIVE", matched: 0 };
-        if (outcome === "missing") return { ok: true, status: "CANCELED", matched: 0, verifiedZero: false };
-        return { ok: true, status: "CANCELED", matched: outcome === "zero" ? 0 : 2, verifiedZero: outcome === "zero" };
+    let closeTs = 0, probes = 0, posts = 0;
+    const e = new Engine({
+      userDataDir: dir(), holdPollMs: 1, restingProofGraceMs: 60,
+      settings: { mode: "auto", dryRun: false, baseUsd: "5.00", maxSteps: 6, entryStyle: "limit", holdSeconds: 5 },
+      market: { bars: [], on() {}, start() {}, stop() {} },
+      live: {
+        hasPrivateKey() { return true; },
+        async getQuote() { return { ok: true, price: 0.5, minOrderSize: 5, asks: [{ price: "0.5", size: "100" }] }; },
+        async marketBuy() { posts++; return { ok: true, live: true, resting: true, orderId: HASH, sizeUsd: "5", shares: 10, limitPrice: 0.5, price: 0.5, tokenId: "t1", slug: "s1" }; },
+        async probeOrder() {
+          probes += 1;
+          if (Date.now() < closeTs) return { ok: true, status: "LIVE", matched: 0, size: 10 };
+          if (outcome === "missing") return { ok: true, status: "CANCELED", matched: 0, verifiedZero: false, size: 10 };
+          return { ok: true, status: "CANCELED_MARKET_RESOLVED", matched: outcome === "zero" ? 0 : 2,
+            verifiedZero: outcome === "zero", size: 10 };
+        },
+        async cancelOrder() { throw new Error("an unfilled order in an open round is not withdrawn"); },
+        async settleResting() { return { filled: true, shares: 2 }; },
       },
-      async settleResting() { return { filled: true, shares: 2 }; },
     });
     e.journal.beginOrder({ clientOrderId: "delay", mode: "auto", side: "UP" });
-    const attempt = e._restingEntry({ params: { isActive: () => true }, round: { closeTs: Date.now() + 5000 },
+    closeTs = Date.now() + 120;
+    const attempt = e._restingEntry({ params: { isActive: () => true }, round: { closeTs },
       clientOrderId: "delay", side: "UP" });
     if (outcome === "late-fill") {
       assert.equal((await attempt).shares, 2);
@@ -183,7 +197,7 @@ async function run() {
       assert.ok(e.journal.pendingOrder());
       assert.equal(e.journal.entries.at(-1).type, "resting_unverified");
     }
-    assert.deepEqual([posts, cancels, reads], [1, 1, outcome === "missing" ? 5 : 2]);
+    assert.equal(posts, 1);
     e.dispose();
   }
 
@@ -220,23 +234,66 @@ async function run() {
     assert.ok(!e.journal.entries.some((x) => x.type === "order_cancel"), "a filled order is not withdrawn");
   }
 
-  // An order that never fills is withdrawn at the deadline and the round is skipped.
+  // An order that never fills is kept on the book until the round closes; the venue
+  // cancels it at the close and the round is skipped without Vespera withdrawing it.
   {
+    let closeTs = 0;
     const cancelled = [];
     const e = engine({
-      async probeOrder() { return { ok: true, status: cancelled.length ? "CANCELED" : "LIVE", matched: 0, verifiedZero: true, size: 10 }; },
+      async probeOrder() {
+        return Date.now() < closeTs
+          ? { ok: true, status: "LIVE", matched: 0, size: 10 }
+          : { ok: true, status: "CANCELED_MARKET_RESOLVED", matched: 0, verifiedZero: true, size: 10 };
+      },
       async cancelOrder(id) { cancelled.push(id); return { ok: true }; },
       async settleResting() { throw new Error("must not settle an empty order"); },
     });
+    e.settings.timeframe = "5m";
     e.running = true;
-    await e._openFromSignal(signal, roundBar());
-    assert.deepStrictEqual(cancelled, [HASH], "the unfilled order is withdrawn exactly once");
+    closeTs = Date.now() + 150;
+    await e._openFromSignal(signal, { ...bar, openTs: closeTs - 600000, closeTs: closeTs - 300000 });
+    assert.deepStrictEqual(cancelled, [], "an unfilled order in an open round is never withdrawn");
     assert.strictEqual(bets(e).length, 0, "nothing is booked");
     assert.strictEqual(e.running, true, "an unfilled limit does not stop the session");
     assert.strictEqual(e.status, "watching");
-    assert.ok(e.journal.entries.some((x) => x.type === "order_cancel" && x.ok === true));
+    assert.ok(e.journal.entries.some((x) => x.type === "order_hold"), "the hold to the round's close is journaled");
+    assert.ok(!e.journal.entries.some((x) => x.type === "order_cancel"), "the venue's own cancel proves the zero");
     assert.ok(e.journal.entries.some((x) => x.type === "order_closed" && x.filled === false));
     assert.ok(!e.journal.pendingOrder(), "a clean skip leaves no pending order behind");
+  }
+
+  // A purged order at the round's close proves its zero from the trade history and
+  // skips automatically instead of pausing for a manual Check order.
+  {
+    let closeTs = 0, inspected = 0;
+    const e = new Engine({
+      userDataDir: dir(), holdPollMs: 1, restingProofGraceMs: 60,
+      settings: { mode: "auto", dryRun: false, baseUsd: "5.00", maxSteps: 6, entryStyle: "limit", holdSeconds: 5, timeframe: "5m" },
+      market: { bars: [], on() {}, start() {}, stop() {} },
+      live: {
+        hasPrivateKey() { return true; },
+        async getQuote() { return { ok: true, price: 0.5, minOrderSize: 5, asks: [{ price: "0.5", size: "100" }] }; },
+        async marketBuy(p) { return { ok: true, live: true, resting: true, orderId: HASH, sizeUsd: p.sizeUsd, shares: 10, limitPrice: 0.5, price: 0.5, tokenId: "t1", slug: "s1" }; },
+        async probeOrder() {
+          return Date.now() < closeTs
+            ? { ok: true, status: "LIVE", matched: 0, size: 10 }
+            : { ok: false, reason: "order_lookup_unavailable" };
+        },
+        async cancelOrder() { throw new Error("a purged order is not withdrawn by Vespera"); },
+        async inspectOrder() { inspected += 1; return { ok: true, kind: "canceled_unfilled", evidence: { orderId: HASH } }; },
+        async settleResting() { throw new Error("must not settle an empty order"); },
+      },
+    });
+    e.running = true;
+    closeTs = Date.now() + 150;
+    await e._openFromSignal(signal, { ...bar, openTs: closeTs - 600000, closeTs: closeTs - 300000 });
+    assert.strictEqual(inspected, 1, "the zero is proven from the closed round exactly once");
+    assert.strictEqual(bets(e).length, 0, "nothing is booked");
+    assert.strictEqual(e.running, true, "a proven zero skips the round without pausing");
+    assert.strictEqual(e.status, "watching");
+    assert.ok(e.journal.entries.some((x) => x.type === "order_closed" && x.filled === false));
+    assert.ok(!e.journal.pendingOrder(), "no pending lock is left behind");
+    e.dispose();
   }
 
   // Reported in the field: the order rested, another trader hit part of it (we are the
@@ -370,10 +427,11 @@ async function run() {
     e.dispose(); restarted.dispose();
   }
 
-  // A cancel that fails leaves a live order: the session stops instead of trading blind.
+  // A cancel of a matched remainder that fails leaves a live order: the session
+  // stops instead of trading blind.
   {
     const e = engine({
-      async probeOrder() { return { ok: true, status: "LIVE", matched: 0, size: 10 }; },
+      async probeOrder() { return { ok: true, status: "LIVE", matched: 2, size: 10 }; },
       async cancelOrder() { return { ok: false, reason: "cancel_failed_500" }; },
       async settleResting() { throw new Error("unreachable"); },
     });

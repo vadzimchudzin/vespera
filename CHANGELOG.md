@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.23 — 2026-12-21
+
+### Changed
+
+- **An unfilled limit entry is no longer withdrawn after the hold window — it rests until the round closes.** Previously a resting GTC that did not fill within `holdSeconds` (45 s by default) was cancelled and the round skipped, losing every late fill the market could still have given at the chosen limit price. Now Vespera keeps the order on the book for the whole round; at the close the venue cancels it itself, a late fill is booked from the round's trade history at the close, and a zero is proven from the venue's terminal view — or, when the venue purges the order, from the closed round's trade history (`resting_unfilled`, no manual Check order). The hold is journaled as `order_hold`. Cancellations remain only where they must still happen: on Stop, for a partially matched remainder, or when there is no round close to wait for. A partial fill still books the matched part and withdraws the rest as before.
+- The holdSeconds setting still controls how long the engine waits for a full fill before switching to hold-to-close bookkeeping; the round's close is now the real deadline.
+
 ## 0.31.22 — 2026-12-21
 
 ### Fixed
