@@ -1817,6 +1817,9 @@ details.adv[open] > summary {
 .chk-head[data-ready="1"] {
   color: var(--pos);
 }
+.chk-head[data-ready="warn"] {
+  color: var(--warn);
+}
 .chk-head[data-ready="0"] {
   color: var(--neg);
 }

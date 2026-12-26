@@ -6,6 +6,62 @@
 
 - **After the first live trade closed, the second one never opened by itself.** The final Polymarket result was applied to the ladder (step 1 became 2 after a loss, or stayed at 1 after a win) and the session resumed, but the candle that closed the first round was marked handled before the result arrived — so the next step was never taken from a fresh signal. The resumed session now evaluates the latest closed candle once, after the ladder has moved: a still-valid setup opens the next trade automatically on the following round. A setup with no signal is skipped as usual; a result that arrives after that round has closed is journaled as `expired_settlement_signal` and never chases a missed round; a halt or daily limit still stops entries. The rest of the strategy, fees and ladder rules are unchanged.
 
+## 0.31.23 — 2026-12-21
+
+### Changed
+
+- **An unfilled limit entry is no longer withdrawn after the hold window — it rests until the round closes.** Previously a resting GTC that did not fill within `holdSeconds` (45 s by default) was cancelled and the round skipped, losing every late fill the market could still have given at the chosen limit price. Now Vespera keeps the order on the book for the whole round; at the close the venue cancels it itself, a late fill is booked from the round's trade history at the close, and a zero is proven from the venue's terminal view — or, when the venue purges the order, from the closed round's trade history (`resting_unfilled`, no manual Check order). The hold is journaled as `order_hold`. Cancellations remain only where they must still happen: on Stop, for a partially matched remainder, or when there is no round close to wait for. A partial fill still books the matched part and withdraws the rest as before.
+- The holdSeconds setting still controls how long the engine waits for a full fill before switching to hold-to-close bookkeeping; the round's close is now the real deadline.
+
+## 0.31.22 — 2026-12-21
+
+### Fixed
+
+- **A limit entry that crossed the book and filled as taker could never be booked: Check order answered `order_fee_schedule_mismatch`.** Polymarket's trade rows carry `fee_rate_bps: "0"` for a taker while the market's fee schedule is charged on top of the notional — for the order of 2026-12-21 07:20 UTC, 2.056845 USDC left the wallet on-chain for 5.25 shares at 0.38 (1.995 + 0.061845 at the saved 0.05 schedule). The reported zero was compared with the saved schedule and refused, which kept the order pending and blocked Start. A taker leg reported with a zero rate is now booked with the fee of the schedule saved with the order; a positive reported rate that differs from the schedule, a missing rate or a missing saved schedule is still refused.
+
+## 0.31.21 — 2026-12-21
+
+### Fixed
+
+- **Every filled limit entry paused trading with `order_outcome_unknown: order_fill_unproven`.** While a round is open Polymarket reports a matched resting order as `MATCHED` without its trades, so the fill could not be proven in the five quick reads after the match; the session paused, the ladder stopped and each fill needed a manual **Check order** after the round (2026-12-16, 12-19 and 12-21 on the production server). A matched order whose only missing proof is its trades now stays under the same pending lock until the round closes and is then booked from the round's confirmed trade history — the evidence Check order already used — for up to two minutes after the close. Nothing is sent or cancelled again, nothing is booked without confirmed trades, and proof that still does not arrive pauses for Check order as before. The wait is journaled as `resting_fill_awaiting_close`.
+
+## 0.31.20 — 2026-12-21
+
+### Fixed
+
+- **A finished round on a v2 Polymarket market could never be settled.** `resolvedOutcome` waited for Gamma's `umaResolutionStatus == "resolved"`, a field v2 markets do not carry (they report `resolutionStatus`). The final-settlement poll always failed with `polymarket_outcome_unavailable`, paused the engine in `waiting_settlement`, stopped new setups from being placed and made Full reset refuse with `settlement`. A v2 market with no `umaResolutionStatus` is now settled from its own `resolutionStatus == "resolved"`; it still requires a closed market and exact 1/0 outcome prices, and any other status still counts as unresolved.
+
+## 0.31.19 — 2026-12-19
+
+### Added
+
+- **A red Full reset (Полный сброс) Telegram button for the paired root administrator in real-money Auto.** One tap opens a single-use, 60-second confirmation bound to the owner, position, pending order and risk settings. Confirmed, it stops trading and auto-resume, withdraws a live Vespera order and verifies the outcome (a proven zero fill can now be released directly), then attempts one FAK sale of the position tracked by Vespera against current bids — never unrelated wallet holdings. Only a verified flat book resets the ladder; daily results and the journal survive. An unknown result, partial sale, insufficient liquidity or unfinished settlement keeps the ladder intact and reports what remains.
+- Inconclusive GTC cancel read-backs are retried without another POST; a resting order that cannot be verified is journaled as `resting_unverified` instead of pausing on a single stale read.
+- The snapshot exposes `pendingClientOrderId`, so panels can show which order is blocking.
+
+## 0.31.18 — 2026-12-19
+
+### Fixed
+
+- **An order whose outcome was lost and which never filled no longer pauses trading forever.** After a round closes, Polymarket purges the order from `GET /data/order`, so a venue CANCELED status can never be read again; with no confirmed trade naming the order the check answered `order_fill_unproven` on every tap — Telegram kept saying «⏳ Polymarket пока не подтвердил исполнение… повторите проверку позже», and «позже» could never succeed. A fully paged, confirmed trade history for the closed round's window with no trade naming the order and no previously observed match is now accepted as affirmative proof the order never filled (`CLOSED_ROUND_NO_TRADES`), because the order can no longer fill: **Check order** releases the unknown-order lock in one tap and asks for a Start. A venue-reported matched size or a previously observed partial match still refuses to guess.
+- Telegram reports the release in Russian and English: the lock is released, nothing was booked, no money moved.
+
+## 0.31.15 — 2026-12-17
+
+### Fixed
+
+- A missing or mismatched ID on a journaled FAK response now leaves the signed order pending for reconciliation instead of booking an unrelated fill.
+- Resting fills are reconciled against signed collateral and confirmed trades, including partial fills and fills during cancellation.
+- Preserve settlement intent across restarts and show pending settlement checks in Telegram.
+
+## 0.31.14 — 2026-12-16
+
+### Fixed
+
+- Recovery keeps the largest previously observed matched quantity for a resting order. A later zero or an incomplete set of trades cannot clear that evidence.
+- Telegram distinguishes an unavailable lookup from a confirmed outcome. Keep trading paused while the outcome is unknown.
+- The server upgrade checks Node.js and sudo up front, bounds its health probe and reports failed preflight as a failure.
+
 ## 0.31.13 — 2026-12-10
 
 ### Fixed

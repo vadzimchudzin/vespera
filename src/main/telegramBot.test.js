@@ -49,7 +49,7 @@ function callback(updateId, userId, data) {
 }
 
 function bot(store, host = fakeHost(), options = {}) {
-  return new TelegramBot({ store, host, getOwner: () => ({ owner: options.owner || "server" }), transport: options.transport, now: options.now || Date.now });
+  return new TelegramBot({ store, host, getOwner: () => ({ owner: options.owner || "server" }), transport: options.transport || (async () => true), now: options.now || Date.now });
 }
 
 async function run() {
@@ -239,10 +239,12 @@ async function run() {
   statusBot.enqueueEvent({ type: "status", payload: "warming_up" });
   statusBot.enqueueEvent({ type: "status", payload: "watching" });
   statusBot.enqueueEvent({ type: "status", payload: "watching" });
-  assert.deepEqual(texts(statusStore), ["Execution status: stopped", "Execution status: running"]);
+  assert.match(texts(statusStore)[0], /^Execution status: stopped\nNo new entries/);
+  assert.deepEqual(texts(statusStore).slice(1), ["Execution status: running"]);
   statusBot.enqueueEvent({ type: "status", payload: { status: "paused", pauseReason: "final_settlement_pending:abc" } });
   statusBot.enqueueEvent({ type: "status", payload: "watching" });
-  assert.deepEqual(texts(statusStore).slice(2), ["Execution status: paused · final_settlement_pending:abc", "Execution status: running"]);
+  assert.match(texts(statusStore)[2], /^Execution status: paused\nWaiting for Polymarket/);
+  assert.deepEqual(texts(statusStore).slice(3), ["Execution status: running"]);
 
   // The executor's interface language is Russian: the bot speaks Russian, buttons included.
   const ruStore = createStore();
@@ -260,11 +262,12 @@ async function run() {
   ruBot.notifyDesktop(true);
   ruBot.notifyDesktop(false);
   assert.deepEqual(texts(ruStore), [
-    "Торговля: остановлена", "Торговля: работает", "Торговля: на паузе · ждём окончательный результат раунда",
+    "Торговля: остановлена\nНовых входов нет. Перед стартом проверьте режим и ставку.", "Торговля: работает",
+    "Торговля: на паузе\nЖдём окончательный результат раунда на Polymarket. До расчёта новых входов не будет.",
     "Ордер: DOWN · $5.000000 · исполнен по 0.48515 · комиссия $0.18020",
     "Расчёт: DOWN · минус · итог $-5.18 · комиссия $0.180200\nСетап: 2 ема · v2 · изменён · d529afb29d84",
     "Сигнал на вход: DOWN · $5.00",
-    "Остановка защитой: торговля остановлена. Проверьте состояние в приложении: из Telegram защиту не снять.",
+    "Торговля: остановлена защитой\nСерия заблокирована защитой. Проверьте убыток и ставку, прежде чем подтверждать новую серию.",
     "Приложение на ПК снова на связи. Торгует по-прежнему сервер.",
     "Приложение на ПК отключилось. На сервер это не влияет: он работает как работал. Управление — здесь, в Telegram.",
   ]);
@@ -281,8 +284,10 @@ async function run() {
   await ruBot.processUpdate(privateMessage(10, "111", "/nonsense"));
   await ruBot.processUpdate(privateMessage(11, "222", "/status"));
   const replies = ruStore.read().outbox.slice(seen);
-  assert.equal(replies[0].text, "Исполнитель: сервер · остановлена · торговля остановлена\nРежим: Авто\nСтратегия: SMA 200/20\n"
-    + "Баланс: $47.25 · кошелёк Polymarket\nСерия: шаг 2 из 6 · убыток $4\nПозиция: нет\nПауза: нет");
+  assert.match(replies[0].text, /^Торговля: остановлена\nИсполнитель: сервер\nНовых входов нет/);
+  assert.match(replies[0].text, /Ордера на реальные деньги\.\nРежим: Авто\nСтратегия: SMA 200\/20/);
+  assert.match(replies[0].text, /Баланс: \$47.25 · кошелёк Polymarket\nСерия: шаг 2 из 6 · убыток \$4/);
+  assert.match(replies[0].text, /Позиция: нет\nСнимок: .* UTC/);
   assert.equal(replies[1].text, "Баланс: $47.25 · кошелёк Polymarket");
   assert.equal(replies[2].text, "Старт на реальные деньги: SMA 200/20 · базовая ставка $5.00 · предел ставки не задан. Подтвердите за 60 секунд.");
   assert.equal(replies[2].keyboard[0][0].text, "Подтвердить старт на реальные деньги");
@@ -346,17 +351,184 @@ async function run() {
     checkHost.call = async (method, args) => (method === "reconcilePendingOrder" ? (checkHost.calls.push({ method, args }), answer) : plain(method, args));
     if (ru) checkHost.engine = { settings: { locale: "ru" } };
     await bot(checkStore, checkHost).processUpdate(via === "button" ? callback(1, "111", "action:check") : privateMessage(1, "111", "/check"));
-    return { text: checkStore.read().outbox.at(-1).text, calls: checkHost.calls.map((c) => c.method) };
+    return { ...checkStore.read().outbox.at(-1), calls: checkHost.calls.map((c) => c.method) };
   }
   const booked = await check({ ok: true, kind: "filled", clientOrderId: "2026-11-26-5m-1795678500000-UP-1",
     fill: { side: "UP", shares: 9.507585, sizeUsd: "3.993186", price: 0.42000003 }, state: { status: "paused" } });
   assert.deepEqual(booked.calls, ["reconcilePendingOrder"]);
   assert.match(booked.text, /^Ордер подтверждён Polymarket: UP 9\.51 @ 0\.42 \(\$3\.99\)/);
   const unproven = await check({ ok: false, reason: "order_fill_unproven", clientOrderId: "c-1" }, { via: "command" });
-  assert.match(unproven.text, /не подтверждён Polymarket \(order_fill_unproven\)\. Ничего не записано/);
+  assert.match(unproven.text, /Polymarket пока не подтвердил исполнение[\s\S]+Не отправляйте ордер повторно[\s\S]+c-1/);
+  assert.doesNotMatch(unproven.text, /order_fill_unproven/);
+  assert.equal(unproven.keyboard[0][0].callback_data, "action:check");
+  assert.ok(!unproven.keyboard.flat().some(key => key.callback_data === "action:start"));
   assert.equal((await check({ ok: false, reason: "no_pending_order" }, { ru: false })).text, "No unresolved order.");
-  const menuRows = new TelegramBot({ store: createStore(), host: { engine: { settings: { locale: "ru" } } }, getOwner: () => ({ owner: "server" }) })._menuKeyboard("111");
-  assert.ok(menuRows.flat().some((b) => b.text === "Проверить ордер" && b.callback_data === "action:check"));
+
+  // Refresh rewrites only the bot panel. Retry cannot revert to an older screen,
+  // and a deleted panel falls back to a normal message.
+  const panelStore = createStore();
+  panelStore.write({ ...panelStore.read(), token: TOKEN, enabled: true, admins: ["111"] });
+  const methods = [];
+  const panelHost = fakeHost({ mode: "paper", book: "paper", plan: {
+    price: 0.5, totalAtRisk: 1319.63, steps: [{ step: 1, stake: 5, capped: true }], limitedByBudget: true,
+  } });
+  const panelBot = bot(panelStore, panelHost, { transport: async (method) => {
+    if (method === "answerCallbackQuery") return;
+    methods.push(method);
+    if (method === "editMessageText") throw new TelegramError("cannot_edit", { status: 400, permanent: true });
+  } });
+  for (const [id, action] of [[1, "action:trades"], [2, "action:ladder"]]) {
+    const update = callback(id, "111", action);
+    Object.assign(update.callback_query.message, { message_id: 47, reply_markup: {
+      inline_keyboard: [[{ callback_data: "action:balance" }]],
+    } });
+    await panelBot.processUpdate(update);
+  }
+  assert.equal(panelStore.read().outbox.length, 1);
+  assert.match(panelStore.read().outbox[0].text, /capped[\s\S]+limit cuts[\s\S]+Balance cannot cover/);
+  await panelBot.flushOutbox();
+  await panelBot.flushOutbox();
+  assert.deepEqual(methods, ["editMessageText", "sendMessage"]);
+  assert.equal(panelStore.read().outbox.length, 0);
+
+  // A dashboard refresh is read-only; old message buttons never authorize an action.
+  const uiStore = createStore();
+  uiStore.write({ ...uiStore.read(), token: TOKEN, enabled: true, admins: ["111"], users: ["222"] });
+  const snapshot = { status: "paused", pauseReason: "venue_down: private diagnostic", autoResumePending: true,
+    settings: { baseUsd: "5.00", dryRun: false, dailyLossLimitUsd: 20, maxSeriesLossUsd: 15 }, todayPnl: "-6.50" };
+  const uiHost = fakeHost(snapshot);
+  uiHost.engine = { settings: { locale: "ru" } };
+  const recorded = [];
+  const desired = [];
+  uiHost.setTelegramDesiredRunning = (value) => desired.push(value);
+  const plainCall = uiHost.call.bind(uiHost);
+  uiHost.call = async (method, args) => {
+    const answer = await plainCall(method, args);
+    if (method === "start" && snapshot.finalPending) return { ok: false, reason: "final_settlement_pending", autoResumePending: true };
+    if (method === "reconcileFinalSettlement") return { ok: false, reason: "final_settlement_pending" };
+    return answer;
+  };
+  let clock = Date.UTC(2026, 11, 17, 5, 32);
+  const uiBot = bot(uiStore, uiHost, { now: () => clock, transport: async (method) => recorded.push(method) });
+  let seq = 0;
+  const latest = () => uiStore.read().outbox.at(-1);
+  const buttons = () => latest().keyboard.flat().map((key) => key.callback_data);
+  const tap = async (data, id = "222") => {
+    await uiBot.processUpdate(callback(++seq, id, data));
+    return latest().text;
+  };
+  const menu = await tap("action:menu");
+  assert.match(menu, /Polymarket недоступен[\s\S]+автозапуск[\s\S]+Сегодня: \$-6.50 · лимит потерь \$20/);
+  assert.doesNotMatch(menu, /Execution:|остановлена/);
+  assert.doesNotMatch(menu, /private diagnostic|venue_down/);
+  assert.deepEqual(recorded, ["answerCallbackQuery"]);
+  assert.ok(buttons().includes("action:stop") && !buttons().some((v) => ["action:admin", "action:start", "action:new"].includes(v)));
+  assert.match(await tap("action:status", "333"), /Доступ не подтверждён/);
+  assert.equal(uiHost.calls.length, 1);
+  snapshot.pauseReason = "order_outcome_unknown: private diagnostic";
+  snapshot.autoResumePending = false;
+  snapshot.orderPending = true;
+  clock += 1000;
+  assert.match(await tap("action:status"), /Исход ордера неизвестен[\s\S]+05:32:01 UTC/);
+  assert.ok(buttons().includes("action:check") && !buttons().includes("action:start"));
+  assert.deepEqual(uiHost.calls.map((call) => call.method), ["snapshot", "snapshot"]);
+  assert.match(await tap("action:start"), /Старт отклонён[\s\S]+Проверить ордер/);
+  assert.equal(uiStore.read().confirmations.length, 0);
+  uiBot.enqueueEvent({ type: "status", payload: "paused", state: snapshot });
+  assert.match(latest().text, /Исход ордера неизвестен/);
+  assert.doesNotMatch(latest().text, /private diagnostic/);
+  assert.ok(buttons().includes("action:check"));
+  uiBot.enqueueEvent({ type: "status", payload: "waiting_settlement", state: { running: false } });
+  assert.doesNotMatch(latest().text, /Торговля: работает/);
+
+  snapshot.orderPending = false;
+  snapshot.finalPending = { clientOrderId: "a", failed: true };
+  snapshot.liveBet = { side: "UP", sizeUsd: "5.00", clientOrderId: "a" };
+  snapshot.pauseReason = "final_settlement_failed: private diagnostic";
+  assert.match(await tap("action:menu"), /не подтвердил итог/);
+  snapshot.finalPending.failureReason = "persistence_failed";
+  assert.match(await tap("action:status"), /Не удалось сохранить расчёт/);
+  delete snapshot.finalPending.failureReason;
+  assert.ok(buttons().includes("action:settlement") && !buttons().includes("action:start"));
+  await tap("action:start");
+  assert.equal(uiStore.read().confirmations.length, 0);
+  snapshot.finalPending.failed = false;
+  snapshot.pauseReason = "final_settlement_pending";
+  assert.match(await tap("action:settlement"), /Ждём окончательный результат/);
+  assert.equal(uiHost.calls.at(-1).method, "reconcileFinalSettlement");
+  assert.deepEqual(desired, []);
+  assert.match(await tap("action:start"), /Старт не сразу/);
+  const cancelId = uiStore.read().confirmations.at(-1).id;
+  await tap("cancel:" + cancelId, "111");
+  assert.equal(uiStore.read().confirmations.length, 1, "only the requester can cancel");
+  await tap("cancel:" + cancelId);
+  await tap("confirm:" + cancelId);
+  await tap("action:start");
+  const oldId = uiStore.read().confirmations.at(-1).id;
+  snapshot.finalPending.clientOrderId = snapshot.liveBet.clientOrderId = "b";
+  await tap("confirm:" + oldId);
+  await tap("action:start");
+  const expiredId = uiStore.read().confirmations.at(-1).id;
+  clock += 60001;
+  await tap("confirm:" + expiredId);
+  assert.equal(uiHost.calls.filter((c) => c.method === "start").length, 0, "cancel, round change and expiry block the start");
+  await tap("action:start");
+  const id = uiStore.read().confirmations.at(-1).id;
+  assert.match(await tap("confirm:" + id), /Запрошен старт после расчёта/);
+  assert.deepEqual(uiHost.calls.at(-1), { method: "start", args: [{ confirmLive: true }] });
+  assert.deepEqual(desired, [true]);
+  assert.ok(buttons().includes("action:stop"));
+  await tap("action:stop");
+  assert.deepEqual(desired, [true, false]);
+  await tap("confirm:" + id);
+  assert.equal(uiHost.calls.filter((c) => c.method === "start").length, 1, "confirmation is single-use");
+
+  for (const [state, expected] of [
+    [{ status: "daily_limit", todayPnl: "-20.00", settings: { dailyLossLimitUsd: 20 } }, /следующего дня/],
+    [{ status: "halt", risk: { halted: true } }, /Серия заблокирована/],
+    [{ status: "paused", pauseReason: "budget_exceeded: hidden" }, /Ставка с комиссией/],
+    [{ status: "paused", pauseReason: "unknown_network_failure: hidden" }, /проверьте журнал/],
+    [{ status: "warming_up", running: true, barsReady: 7, settings: { slowPeriod: 50 } }, /Свечи: 7 из 50/],
+    [{ status: "watching", running: true, feed: { degraded: true } }, /Ждём сигнала[\s\S]+Binance.US/],
+  ]) {
+    const report = await ask(state, { ru: true });
+    assert.match(report, expected);
+    assert.doesNotMatch(report, /hidden/);
+  }
+
+  // A reset is bound to the server owner, actual exposure and one root tap.
+  let resets = 0;
+  uiHost.emergencyReset = async () => { resets++; return { ok: false, reason: "pending" }; };
+  Object.assign(snapshot, { running: true, autoResumePending: false, finalPending: null,
+    orderPending: true, pendingClientOrderId: "pending-a", liveBet: null });
+  await tap("action:menu");
+  assert.ok(!buttons().includes("action:reset"));
+  await tap("action:reset");
+  assert.equal(uiStore.read().confirmations.length, 0);
+  await tap("action:menu", "111");
+  const resetButton = latest().keyboard.flat().find(k => k.callback_data === "action:reset");
+  assert.equal(resetButton.style, "danger");
+  assert.match(resetButton.text, /Полный сброс/);
+  await tap("action:reset", "111");
+  assert.equal(latest().keyboard[0][0].style, "danger");
+  const stale = buttons()[0];
+  snapshot.pendingClientOrderId = "pending-b";
+  await tap(stale, "111");
+  assert.equal(resets, 0);
+  await tap("action:reset", "111");
+  const expired = buttons()[0];
+  clock += 61000;
+  await tap(expired, "111");
+  assert.equal(resets, 0);
+  await tap("action:reset", "111");
+  const confirmReset = buttons()[0];
+  await tap(confirmReset, "222");
+  assert.equal(resets, 0);
+  assert.match(await tap(confirmReset, "111"), /Лестница не сброшена/);
+  assert.equal(desired.at(-1), false);
+  assert.ok(buttons().includes("action:check"));
+  await tap(confirmReset, "111");
+  assert.equal(resets, 1);
 
   for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   console.log("telegram bot tests ok");

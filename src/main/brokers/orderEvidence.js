@@ -34,6 +34,8 @@ function legsOf(trade, prepared) {
 }
 
 function tally(trades, prepared) {
+  if (!positive(prepared.limitPrice) || Number(prepared.limitPrice) >= 1 || !positive(prepared.sizeUsd))
+    return fail("order_evidence_invalid");
   const exponent = Number(prepared.feeExponent);
   let shares = 0;
   let spent = 0;
@@ -47,10 +49,15 @@ function tally(trades, prepared) {
       const price = Number(leg.price);
       if (!positive(leg.size) || !positive(leg.price) || price >= 1 || price > Number(prepared.limitPrice) + PRICE_EPS) return fail("trade_amount_invalid");
       if (leg.feeBps == null || leg.feeBps === "" || !Number.isFinite(Number(leg.feeBps)) || Number(leg.feeBps) < 0) return fail("order_fee_unproven");
-      const rate = Number(leg.feeBps) / 10000;
+      const reported = Number(leg.feeBps) / 10000;
       // Takers pay the market's schedule saved with the order; a maker fill carries
       // the venue's maker rate (zero on crypto rounds) and is booked as reported.
-      if (leg.taker && (!Number.isFinite(Number(prepared.feeRate)) || Math.abs(rate - Number(prepared.feeRate)) > 1e-8)) return fail("order_fee_schedule_mismatch");
+      // The venue's taker rows carry fee_rate_bps "0" while the schedule is charged on
+      // top of the notional (checked on-chain), so a zero is booked at the saved
+      // schedule; a positive rate that differs from it is still refused.
+      const scheduled = Number(prepared.feeRate);
+      if (leg.taker && (!Number.isFinite(scheduled) || scheduled < 0 || (reported > 0 && Math.abs(reported - scheduled) > 1e-8))) return fail("order_fee_schedule_mismatch");
+      const rate = leg.taker ? scheduled : reported;
       shares += size;
       spent += size * price;
       fee += rate > 0 ? takerFee(size, price, { rate, exponent }) : 0;
@@ -61,6 +68,7 @@ function tally(trades, prepared) {
 
 function filled(pending, prepared, sums, status, ids, feeSource) {
   const { shares, spent, fee } = sums;
+  if (shares + 1e-6 < Number(pending.observedMatched || 0)) return fail("trade_evidence_incomplete");
   return {
     ok: true, kind: "filled",
     order: { side: pending.side, orderId: prepared.orderId, tokenId: prepared.tokenId, slug: prepared.slug,
@@ -73,9 +81,9 @@ function filled(pending, prepared, sums, status, ids, feeSource) {
 // Once its round has closed the venue answers GET /data/order with an empty body
 // (the order is purged), but our trades stay in the trade history. The order can
 // no longer fill, so every CONFIRMED trade that names it is the complete fill.
-async function inspectFromTradeHistory(client, pending, prepared, now) {
+async function inspectFromTradeHistory(client, pending, prepared, now, expectedMatched = null) {
   const closeTs = Number(pending.roundCloseTs || pending.round?.closeTs);
-  if (!(closeTs > 0) || now < closeTs) return fail("order_lookup_unavailable");
+  if (!Number.isFinite(closeTs) || !(closeTs > 0) || now < closeTs) return fail("order_lookup_unavailable");
   if (typeof client.listTrades !== "function") return fail("order_lookup_unavailable");
   const openTs = Number(pending.roundOpenTs || pending.round?.openTs) || closeTs - 15 * 60 * 1000;
   const from = Math.floor(openTs / 1000) - 120;
@@ -90,19 +98,35 @@ async function inspectFromTradeHistory(client, pending, prepared, now) {
     const rows = Array.isArray(result.json) ? result.json : result.json.data;
     if (!Array.isArray(rows)) return fail("trade_evidence_invalid");
     for (const trade of rows) {
-      if (!trade || typeof trade.id !== "string") continue;
+      if (!trade || typeof trade.id !== "string" || !trade.id) return fail("trade_evidence_invalid");
       const ours = same(trade.taker_order_id, prepared.orderId) ||
         (Array.isArray(trade.maker_orders) && trade.maker_orders.some((m) => m && same(m.order_id, prepared.orderId)));
-      if (ours) found.set(trade.id, trade);
+      if (ours) {
+        if (found.has(trade.id)) return fail("trade_evidence_incomplete");
+        found.set(trade.id, trade);
+      }
     }
     const next = Array.isArray(result.json) ? "" : String(result.json.next_cursor || "");
-    if (!next || next === "LTE=" || next === cursor) { cursor = null; break; }
+    if (!next || next === "LTE=") { cursor = null; break; }
+    if (next === cursor) return fail("trade_evidence_incomplete");
     cursor = next;
   }
   if (cursor !== null) return fail("trade_evidence_incomplete");
-  if (!found.size) return fail("order_fill_unproven");
+  if (!found.size) {
+    // The round is closed, pagination completed and no confirmed trade names the
+    // order, while no partial match was ever observed on it. The venue purges
+    // such an order from GET /data/order, so its absence here is affirmative
+    // evidence it never filled — the same history the fill path above trusts.
+    if ((expectedMatched == null || Number(expectedMatched) === 0) &&
+        Number(pending.observedMatched || 0) === 0) {
+      return { ok: true, kind: "canceled_unfilled", evidence: { orderId: prepared.orderId, maker: prepared.maker,
+        tokenId: prepared.tokenId, status: "CLOSED_ROUND_NO_TRADES", matched: 0, tradeIds: [], checkedAt: now } };
+    }
+    return fail("order_fill_unproven");
+  }
   const sums = tally([...found.values()], prepared);
   if (!sums.ok) return sums;
+  if (expectedMatched != null && Math.abs(sums.shares - expectedMatched) > 1e-6) return fail("trade_evidence_incomplete");
   if (!(sums.shares > 0) || sums.spent > Number(prepared.sizeUsd) + 1e-6 || !Number.isFinite(sums.spent)) return fail("trade_evidence_incomplete");
   return filled(pending, prepared, sums, "CLOSED_ROUND", [...found.keys()], "confirmed_trade_history_after_close");
 }
@@ -115,6 +139,9 @@ async function inspectOrder(client, pending, walletAddress, { now = Date.now() }
   if (!positive(prepared.feeExponent)) return fail("order_fee_unproven");
   const response = await client.getOrder(prepared.orderId);
   if (response?.ok && response.json == null) return inspectFromTradeHistory(client, pending, prepared, now);
+  const closeTs = Number(pending.roundCloseTs || pending.round?.closeTs);
+  const closed = closeTs > 0 && now >= closeTs;
+  if (!response?.ok && response?.status === 404 && closed) return inspectFromTradeHistory(client, pending, prepared, now);
   if (!response?.ok || !response.json) return fail(response?.status === 404 ? "order_not_found_unproven" : "order_lookup_unavailable");
   const order = response.json;
   if (!same(order.id, prepared.orderId) || !same(order.maker_address, prepared.maker) ||
@@ -130,6 +157,11 @@ async function inspectOrder(client, pending, walletAddress, { now = Date.now() }
       tokenId: prepared.tokenId, status, matched: 0, tradeIds: [], checkedAt: now } };
   }
   const matched = Number(order.size_matched);
+  // Do not substitute history for a contradictory zero or a malformed list.
+  if (closed && positive(order.size_matched) && (order.associate_trades == null ||
+      (Array.isArray(order.associate_trades) && !order.associate_trades.length))) {
+    return inspectFromTradeHistory(client, pending, prepared, now, matched);
+  }
   if (!positive(order.size_matched) || !Array.isArray(order.associate_trades) || !order.associate_trades.length) return fail("order_fill_unproven");
   const ids = [...new Set(order.associate_trades)];
   if (ids.length > 100 || ids.some((id) => typeof id !== "string" || !id || id.length > 200)) return fail("order_evidence_invalid");

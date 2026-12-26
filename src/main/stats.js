@@ -132,6 +132,9 @@ function computeStats(entries, { book = "paper", maxSteps = 6 } = {}) {
     seriesWon: seriesDone,
     seriesHalted,
     stepHits,
+    // Reuse the filtered rows, not the journal tail (which includes other books and skips).
+    recent: rows.slice(-5).reverse().map(({ side, sizeUsd, pnl, roundOpenTs, ts }) =>
+      ({ side, sizeUsd, pnl, at: roundOpenTs || ts })),
     setupVersions: [...setupGroups.values()].map((group) => ({
       ...group,
       pnl: Number(group.pnl.toFixed(2)),

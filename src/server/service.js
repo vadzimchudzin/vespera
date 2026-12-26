@@ -268,7 +268,7 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
   let engineSeenRunning = false;
   let telegramBot = null;
   // Start answered «the final result of a trade is awaited»: the engine goes on by itself after it
-  const awaitingFinal = (result) => /^final_settlement_pending/.test(String((result && result.reason) || ""));
+  const awaitingFinal = (result) => result?.autoResumePending === true && /^final_settlement_pending/.test(result.reason);
   const serialize = (work) => {
     const result = queue.then(work, work);
     queue = result.catch(() => {});

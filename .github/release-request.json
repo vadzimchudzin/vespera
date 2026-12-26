@@ -1,6 +1,6 @@
 {
-  "version": "0.31.13",
-  "reason": "Trading starts again after a resting limit filled while the app was down",
-  "baselineCommit": "18f7600",
+  "version": "0.31.15",
+  "reason": "Verify signed FAK order identity, reconcile resting fills and preserve settlement intent",
+  "baselineCommit": "bd47dfc",
   "attempt": 1
 }

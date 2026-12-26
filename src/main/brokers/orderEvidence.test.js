@@ -36,6 +36,25 @@ async function run() {
     [{ fee_rate_bps: "30" }, "order_fee_schedule_mismatch"], [{ size: "5000000" }, "trade_evidence_incomplete"],
   ]) assert.equal((await inspectOrder(client({ async getTrade(id) { return { ok: true, json: [{ ...trades.find((t) => t.id === id), ...change }] }; } }), pending, maker)).reason, reason);
 
+  // Polymarket's answer for the marketable limit of 2026-12-21: the order is purged after the close and
+  // the taker row carries fee_rate_bps "0", while 2.056845 USDC left the wallet on-chain (1.995 + 0.061845 fee at 0.05).
+  {
+    const closeTs = 1797837899999;
+    const crossed = { side: "UP", roundOpenTs: 1797837600000, roundCloseTs: closeTs, observedMatched: 5.25,
+      prepared: { orderId: hash, maker, tokenId: "123", slug: "btc-updown-5m-1797837600", sizeUsd: "2.100000", limitPrice: 0.4, feeRate: 0.05, feeExponent: 1 } };
+    const row = { id: "v1", taker_order_id: hash, asset_id: "123", side: "BUY", trader_side: "TAKER", status: "CONFIRMED", size: "5.25", price: "0.38", fee_rate_bps: "0", maker_orders: [] };
+    const purged = (trade) => ({ async getOrder() { return { ok: true, json: null }; }, async getTrade() { throw new Error("unused"); },
+      async listTrades() { return { ok: true, json: { data: [trade], next_cursor: "LTE=" } }; } });
+    const booked = await inspectOrder(purged(row), crossed, maker, { now: closeTs + 1000 });
+    assert.equal(booked.ok, true, `a taker fill reported with a zero rate must reconcile, got ${booked.reason}`);
+    assert.equal(booked.order.sizeUsd, "1.995000");
+    assert.equal(booked.order.shares, 5.25);
+    assert.ok(Math.abs(Number(booked.order.feeUsd) - 0.061845) < 1e-5, `fee is booked at the saved schedule, got ${booked.order.feeUsd}`);
+    assert.equal((await inspectOrder(purged({ ...row, fee_rate_bps: "1000" }), crossed, maker, { now: closeTs + 1000 })).reason, "order_fee_schedule_mismatch");
+    assert.equal((await inspectOrder(purged({ ...row, fee_rate_bps: "" }), crossed, maker, { now: closeTs + 1000 })).reason, "order_fee_unproven");
+    assert.equal((await inspectOrder(purged(row), { ...crossed, prepared: { ...crossed.prepared, feeRate: undefined } }, maker, { now: closeTs + 1000 })).reason, "order_fee_schedule_mismatch");
+  }
+
   // Resting GTC order hit by someone else: we are the MAKER of the trade. The trade's
   // own side/asset/size/price belong to the taker (here: buying the opposite outcome).
   const resting = { side: "UP", prepared: { orderId: hash, maker, tokenId: "123", slug: "btc-updown-5m-1", sizeUsd: "4", limitPrice: 0.42, feeRate: 0.07, feeExponent: 1 } };
@@ -102,6 +121,22 @@ async function run() {
   venue.getBalance = async () => null;
   await assert.rejects(venue.marketBuy({ side: "UP", sizeUsd: "5" }), (error) => error.ambiguous === true && error.code === "order_outcome_unknown", "successful response without filled amounts cannot substitute the quote");
   assert.equal(posts, 1);
+  // Even plausible FAK fill amounts must belong to the order recorded before POST.
+  let preparedId;
+  const buy = () => venue.marketBuy({ side: "UP", sizeUsd: "5",
+    onPrepared: ({ orderId }) => { preparedId = orderId; } });
+  for (const replyId of [hash, undefined]) {
+    venue.client.postOrder = async () => ({ ok: true, status: 200,
+      json: { success: true, orderID: replyId, makingAmount: "3", takingAmount: "6" } });
+    await assert.rejects(buy, (err) => err.ambiguous && err.code === "order_outcome_unknown",
+      "wrong or missing FAK hash must leave reconciliation pending");
+  }
+  venue.client.postOrder = async () => ({ ok: true, status: 200,
+    json: { success: true, orderId: preparedId, makingAmount: "3", takingAmount: "6" } });
+  const partial = await buy();
+  assert.equal(partial.orderId, preparedId);
+  assert.equal(partial.sizeUsd, "3.000000");
+  assert.equal(partial.partial, true);
   console.log("Authoritative order evidence tests ok");
 }
 run().catch((error) => { console.error(error); process.exitCode = 1; });

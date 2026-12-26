@@ -602,6 +602,11 @@ async function payoutCase({ payout, side, settleClose, expectPnl, label }) {
       client: { eventBySlug: async () => ({ ok: true, status: 200, json: { markets: [{ closed: false }] } }) },
     });
     assert.deepStrictEqual(await open.resolvedOutcome("x"), { resolved: false });
+    const v2 = (patch) => new PolymarketAdapter({ client: { eventBySlug: async () => ({ ok: true, json: { markets: [{ closed: true, version: "v2", resolutionStatus: "resolved", outcomes: '["Up","Down"]', outcomePrices: '["1","0"]', ...patch }] } }) } });
+    assert.deepStrictEqual(await v2({}).resolvedOutcome("x"), { resolved: true, outcome: "UP" }, "v2 markets carry resolutionStatus, not umaResolutionStatus");
+    for (const patch of [{ resolutionStatus: "pending" }, { resolutionStatus: undefined }, { umaResolutionStatus: "proposed" }, { closed: false }, { version: "v1" }]) {
+      assert.deepStrictEqual(await v2(patch).resolvedOutcome("x"), { resolved: false }, "v2 fallback must still require explicit resolution");
+    }
     for (const patch of [{ umaResolutionStatus: "proposed" }, { umaResolutionStatus: null }, { outcomePrices: '["0.01","0.99"]' }, { outcomePrices: '["0.5","0.5"]' }]) {
       const pending = new PolymarketAdapter({ client: { eventBySlug: async () => ({ ok: true, json: { markets: [{ closed: true, umaResolutionStatus: "resolved", outcomes: '["Up","Down"]', outcomePrices: '["0","1"]', ...patch }] } }) } });
       assert.deepStrictEqual(await pending.resolvedOutcome("x"), { resolved: false }, "price and closure alone do not prove final resolution");

@@ -1,7 +1,7 @@
 "use strict";
 
 const https = require("https");
-const { toRussian, keyboardToRussian } = require("./telegramRu");
+const { toRussian, keyboardToRussian, guidanceRu } = require("./telegramRu");
 const { view: balanceView } = require("../shared/balance");
 const crypto = require("crypto");
 
@@ -15,6 +15,147 @@ const LIVE_SETTINGS = new Set([
   "fastPeriod", "slowPeriod", "maType",
 ]);
 
+function limit(value) { return value == null ? "?" : Number(value) > 0 ? "$" + value : "off"; }
+function button(text, action) { return { text, callback_data: `action:${action}` }; }
+function navigation() { return [button("Refresh status", "status"), button("Menu", "menu")]; }
+
+const ICONS = {
+  reset: "🛑", menu: "🏠", status: "🔄", balance: "💰", trades: "📊", ladder: "🪜", start: "▶️", stop: "⏹",
+  check: "🔎", settlement: "🧾", strategy: "🎯", settings: "⚙️", new: "🔁", help: "❓", admin: "🔐",
+};
+
+function decorate(keyboard) {
+  return keyboard?.map(row => row.map(key => {
+    const action = key.callback_data?.split(":");
+    if (action?.[0] !== "action" || !Object.hasOwn(ICONS, action[1])) return key;
+    const name = action[1];
+    const style = ["stop", "reset"].includes(name) ? "danger" : name === "start" ? "success" :
+      ["check", "settlement", "status"].includes(name) ? "primary" : null;
+    return { ...key, text: `${ICONS[name]} ${key.text}`, ...(style ? { style } : {}) };
+  }));
+}
+
+function bookButtons() { return [button("Ladder", "ladder"), button("Trades", "trades")]; }
+function usd(value) { return value != null && Number.isFinite(Number(value)) ? "$" + Number(value).toFixed(2) : "—"; }
+function seriesLine(risk) {
+  return `Series: step ${risk?.step ?? "?"}/${risk?.maxSteps ?? "?"} · loss $${risk?.seriesLossUsd ?? "?"}`;
+}
+
+function ladderLines(state, ru) {
+  const { risk, plan } = state;
+  const lines = [ru ? "🪜 Лестница" : "🪜 Ladder", seriesLine(risk)];
+  if (blockedSeries(state)) lines.push(ru ? "⛔ Серия остановлена" : "⛔ Series halted");
+  else if (state.orderPending) lines.push(ru ? "Ждём подтверждения ордера" : "Awaiting order confirmation");
+  else if (state.liveBet || state.paper?.openBet) {
+    lines.push((ru ? "В позиции: " : "Open stake: ") + usd((state.liveBet || state.paper.openBet).sizeUsd));
+  } else lines.push((ru ? "Ставка по плану: " : "Planned stake: ") + usd(risk?.size));
+  if (!plan) return lines;
+  lines.push("", (ru ? "Новая серия при цене " : "Fresh series at price ") + plan.price);
+  for (const row of plan.steps) {
+    const marker = !blockedSeries(state) && row.step === risk.step ? "▶" : "▫️";
+    lines.push(`${marker} ${row.step}  ·  ${usd(row.stake)}` + (row.capped ? (ru ? " · лимит ставки" : " · capped") : ""));
+  }
+  if (plan.limitedByBudget) lines.push(ru ? "Дальше — лимит потерь серии" : "Series loss limit cuts the plan short");
+  lines.push((ru ? "Риск с комиссиями: " : "Risk incl. fees: ") + usd(plan.totalAtRisk));
+  const short = plan.steps.filter(row => row.winNet < 0);
+  if (short.length) {
+    const steps = short.map(row => row.step).join(", ");
+    lines.push(ru ? "⚠️ Даже при выигрыше серия в минусе на шагах: " + steps
+      : "⚠️ A win still leaves a net series loss at steps: " + steps);
+  }
+  const balance = balanceView(state);
+  const available = balance.book === "dry" ? balance.virtual : balance.state === "ok" ? balance.value : null;
+  if (available != null && Number(available) < plan.totalAtRisk) {
+    lines.push(ru ? "⚠️ Баланса не хватит на весь план с первого шага." : "⚠️ Balance cannot cover the full plan from step one.");
+  }
+  lines.push(ru ? "Оценка, не ордер. Цена и лимиты могут изменить вход." : "Estimate only. Prices and limits may change the entry.");
+  return lines;
+}
+
+function tradeLines(state, ru) {
+  const stats = state.stats;
+  const lines = [ru ? "📊 Закрытые сделки" : "📊 Settled trades"];
+  if (!stats?.count) return [...lines, ru ? "Пока нет сделок" : "No settled trades yet"];
+  lines.push(`✅ ${stats.wins}  ·  ❌ ${stats.losses}  ·  P&L ${usd(stats.pnl)}`,
+    (ru ? "Комиссии: " : "Fees: ") + usd(stats.fees), "", ru ? "Последние · UTC" : "Recent · UTC");
+  for (const row of stats.recent || []) {
+    const time = Number.isFinite(row.at) ? new Date(row.at).toISOString().slice(5, 16).replace("T", " ") : "—";
+    lines.push(`${time}  ${row.side === "UP" ? "↑" : row.side === "DOWN" ? "↓" : "·"} ${usd(row.sizeUsd)} → ${usd(row.pnl)}`);
+  }
+  return lines;
+}
+
+// Only known reason codes are rendered. The suffix is often a raw exchange/network error.
+const GUIDANCE = {
+  order_outcome_unknown: "Polymarket has not confirmed the order. Use Check order; do not place it again.",
+  resting_order_recovered: "A limit order survived a restart. Use Check order and verify it on Polymarket.",
+  order_pending: "An order is being processed. Refresh status before taking another action.",
+  final_settlement_pending: "Waiting for Polymarket’s final result. No new entries until it is confirmed.",
+  final_settlement_failed: "The final result is unconfirmed. Check settlement in the desktop app; do not restart.",
+  checkpoint_failed: "Settlement could not be saved. Check storage and the journal on the executor before restarting.",
+  missing_settlement_bar: "The round candle is missing. Check the data feed and settlement in the desktop app.",
+  waiting_settlement: "A position is open. Wait for the round result; Stop does not close the position.",
+  test_open_bet: "A test position is open. Check it in the desktop app.",
+  daily_limit: "Daily loss limit reached. Wait for the next day on the executor. New series does not reset daily losses.",
+  halted: "The series is blocked. Review the loss and stake before confirming a new series.",
+  budget_exceeded: "Stake and fees exceed the remaining budget. Check series and daily limits before restarting.",
+  venue_down: "Polymarket is unavailable. Check connectivity and refresh status.",
+  proxy: "The proxy connection failed. Check proxy settings on the executor.",
+  geoblocked: "Trading is unavailable in this region. Do not restart live trading.",
+  auto_not_wired: "Auto is not configured. Check the connection in the desktop app.",
+  insufficient_balance: "Insufficient funds for the stake and fee. Check the wallet and stake.",
+  below_min_size: "The stake is below the minimum lot. Review the lot and limits in the desktop app.",
+  orders_rejected: "Repeated order rejections. Check the journal and Polymarket account before restarting.",
+  processing_error: "Processing failed. Inspect the executor journal before restarting.",
+  feed_source_not_binance_com: "The candle source changed. Check the feed in the desktop app.",
+  paused: "Check the executor journal and any open orders before restarting.",
+  stopped: "No new entries. Check mode and stake before starting.",
+  warming_up: "Waiting for candle history. No restart needed.",
+  watching: "Waiting for a strategy signal. No action needed.",
+  running: "Strategy is active. Stop prevents new entries.",
+};
+
+function reasonCode(reason) {
+  const code = String(reason || "").split(":", 1)[0];
+  if (code === "final_settlement_checkpoint_failed" || code === "settlement_checkpoint_failed") return "checkpoint_failed";
+  if (code.startsWith("proxy_")) return "proxy";
+  return Object.hasOwn(GUIDANCE, code) ? code : "paused";
+}
+
+function blockedSeries(state) {
+  return state.risk?.halted || state.risk?.lotConfirmed === false || (state.status === "halt" && state.risk?.halted == null);
+}
+function unresolved(state) {
+  return Boolean(state.liveBet || state.paper?.openBet || state.orderPending || state.testPositionActive || state.finalPending);
+}
+
+// The only live position for which Start can request a future resume is the very
+// same round awaiting its final result. This is still a confirmed real-money Start.
+function canArmResume(state) {
+  const pending = state.finalPending;
+  return state.mode === "auto" && state.settings?.dryRun === false && pending && !pending.failed &&
+    !state.autoResumePending && !state.orderPending && !state.testPositionActive && !state.paper?.openBet &&
+    (!state.liveBet || (pending.clientOrderId && pending.clientOrderId === state.liveBet.clientOrderId));
+}
+
+function diagnosis(state) {
+  const reason = state.pauseReason && reasonCode(state.pauseReason);
+  if (state.finalPending?.failed) return state.finalPending.failureReason === "persistence_failed" ? "checkpoint_failed" : "final_settlement_failed";
+  if (state.finalPending) return "final_settlement_pending";
+  if (reason) return reason;
+  if (state.orderPending || ["order_sent", "order_live"].includes(state.status)) return state.running ? "order_pending" : "order_outcome_unknown";
+  if (state.testPositionActive) return "test_open_bet";
+  if (state.liveBet || state.paper?.openBet || state.status === "waiting_settlement") return "waiting_settlement";
+  if (blockedSeries(state)) return "halted";
+  const daily = state.settings?.dailyLossLimitUsd;
+  if (!state.running && daily > 0 && -Number(state.todayPnl) >= daily) return "daily_limit";
+  if (state.status === "daily_limit" && (state.todayPnl == null || daily == null)) return "daily_limit";
+  if (state.status === "paused") return "paused";
+
+  if (!state.running) return "stopped";
+  return ["watching", "warming_up"].includes(state.status) ? state.status : "running";
+}
+
 // The balance as the bot says it, from the same rules as the window (shared/balance.js): Paper is the virtual book, Auto
 // is the Polymarket wallet, and a dry run adds its virtual account on a line of its own. A number that was not read from
 // the wallet is never given out as the wallet's.
@@ -23,7 +164,7 @@ function balanceLines(state) {
   let head;
   if (balance.value != null) head = `Balance: $${balance.value} · ${balance.source === "paper" ? "paper" : "wallet"}${balance.state === "stale" ? " · last known" : ""}`;
   else if (balance.state === "checking") head = "Balance: checking";
-  else head = `Balance: unavailable${balance.reason ? ` (${balance.reason})` : ""}`;
+  else head = `Balance: unavailable${["no_balance", "server_unreachable", "auto_not_wired", "geoblocked"].includes(balance.reason) ? ` (${balance.reason})` : ""}`;
   return balance.virtual != null ? [head, `Dry-run account: $${balance.virtual}`] : [head];
 }
 
@@ -63,6 +204,9 @@ function telegramApi(token, method, payload = {}, timeoutMs = REQUEST_TIMEOUT_MS
         let result;
         try { result = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
         catch { return reject(new TelegramError("telegram_invalid_response", { status: response.statusCode || 0 })); }
+        if (method === "editMessageText" && result.error_code === 400 && /^Bad Request: message is not modified/i.test(result.description || "")) {
+          return resolve(true);
+        }
         if (response.statusCode === 429 || result.error_code === 429) {
           return reject(new TelegramError("telegram_rate_limited", {
             status: 429,
@@ -86,11 +230,13 @@ function validateToken(token) {
   return typeof token === "string" && /^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token);
 }
 
-function addOutbox(store, chatId, text, keyboard = undefined) {
+function addOutbox(store, chatId, text, keyboard = undefined, editId = null) {
   if (!chatId || typeof text !== "string" || !text) return false;
   let accepted = false;
   try {
     store.update((config) => {
+      // A delayed retry must never overwrite a newer screen for the same message.
+      if (editId) config.outbox = config.outbox.filter(row => row.chatId !== String(chatId) || row.editId !== editId);
       if (config.outbox.length >= MAX_OUTBOX) {
         config.lastError = "telegram_outbox_full";
         return;
@@ -100,6 +246,7 @@ function addOutbox(store, chatId, text, keyboard = undefined) {
         chatId: String(chatId),
         text: text.slice(0, 3900),
         ...(keyboard ? { keyboard } : {}),
+        ...(editId ? { editId } : {}),
         attempts: 0,
         nextAt: Date.now(),
       });
@@ -291,9 +438,9 @@ class TelegramBot {
     return this._russian() ? toRussian(text) : text;
   }
 
-  async _reply(chatId, text, keyboard) {
+  async _reply(chatId, text, keyboard, editId = null) {
     const russian = this._russian();
-    return addOutbox(this.store, chatId, this._safeText(russian ? toRussian(text) : text), russian ? keyboardToRussian(keyboard) : keyboard);
+    return addOutbox(this.store, chatId, this._safeText(russian ? toRussian(text) : text), decorate(russian ? keyboardToRussian(keyboard) : keyboard), editId);
   }
 
   _safeText(value) {
@@ -332,11 +479,20 @@ class TelegramBot {
     return this.command ? this.command(method, args) : this.host.call(method, args);
   }
 
-  _riskFingerprint(state) {
+  _riskFingerprint(state, action) {
     const settings = state.settings || {};
     const fields = ["dryRun", "baseUsd", "maxSteps", "sizingMode", "fixedStakes", "maxStakeUsd", "maxSeriesLossUsd", "dailyLossLimitUsd", "maxEntryPrice", "minOpeningAtr", "minCrossTicks", "confirmCount", "fastPeriod", "slowPeriod", "maType", "strategyId", "symbol", "timeframe"];
     const values = Object.fromEntries(fields.map((key) => [key, settings[key] ?? state[key] ?? null]));
     values.mode = state.mode;
+    if (action === "emergency_reset") {
+      values.target = [state.running, state.orderPending, state.pendingClientOrderId,
+        state.liveBet?.clientOrderId, state.liveBet?.tokenId, state.liveBet?.shares,
+        settings.walletAddress, state.testPositionActive];
+    }
+    values.pendingRound = state.finalPending ? [state.finalPending.clientOrderId, state.finalPending.createdAt] : null;
+    values.autoResumePending = Boolean(state.autoResumePending);
+    values.entryStyle = settings.entryStyle;
+    values.holdSeconds = settings.holdSeconds;
     values.risk = state.risk ? {
       step: state.risk.step,
       seriesLossUsd: state.risk.seriesLossUsd,
@@ -345,18 +501,62 @@ class TelegramBot {
     return crypto.createHash("sha256").update(JSON.stringify(values)).digest("hex");
   }
 
-  _menuKeyboard(userId) {
-    const locale = this.host?.engine?.settings?.locale || this.host?.store?.value?.locale || "en";
-    const ru = locale === "ru";
-    const button = (label, action) => ({ text: label, callback_data: `action:${action}` });
-    const rows = [
-      [button(ru ? "Статус" : "Status", "status"), button(ru ? "Баланс" : "Balance", "balance")],
-      [button(ru ? "Старт" : "Start", "start"), button(ru ? "Стоп" : "Stop", "stop")],
-      [button(ru ? "Новая серия" : "New series", "new"), button(ru ? "Стратегия" : "Strategy", "strategy")],
-      [button(ru ? "Проверить ордер" : "Check order", "check")],
-      [button(ru ? "Настройки" : "Settings", "settings"), ...(this._root(this._config()) === userId ? [button(ru ? "Админка" : "Admin", "admin")] : [])],
-    ];
+  _panel(chatId, text, rows = [], editId = null) {
+    return this._reply(chatId, text, [...rows, navigation()], editId);
+  }
+
+  _guidance(code) {
+    return this._russian() ? guidanceRu[code] : GUIDANCE[code];
+  }
+
+  _details(state, code) {
+    const lines = [this._guidance(code)];
+    if (state.autoResumePending) lines.push("Auto-resume pending, subject to checks. Stop cancels it.");
+    else if (state.finalPending || code === "venue_down") lines.push("Auto-resume is off.");
+    if (code === "warming_up" && Number.isInteger(state.barsReady) && state.settings?.slowPeriod) {
+      lines.push(`Candles: ${state.barsReady}/${state.settings.slowPeriod}`);
+    }
+    if (state.feed?.degraded) lines.push("Feed: Binance.US fallback. Signals may differ from Binance.com.");
+    return lines;
+  }
+
+  _controls(state, code, allowStart = true) {
+    const rows = [];
+    if (state.running || state.autoResumePending) rows.push([button(state.running ? "Stop" : "Stop auto-resume", "stop")]);
+    if (state.finalPending) rows.push([button("Check settlement", "settlement")]);
+    if (["order_outcome_unknown", "resting_order_recovered"].includes(code)) rows.push([button("Check order", "check")]);
+    if (!allowStart || state.running || state.autoResumePending || blockedSeries(state)) return rows;
+    if (canArmResume(state)) rows.push([button("Start after settlement", "start")]);
+    else if (!unresolved(state) && !["daily_limit", "checkpoint_failed", "final_settlement_failed", "final_settlement_pending",
+      "order_outcome_unknown", "resting_order_recovered", "geoblocked", "waiting_settlement"].includes(code)) {
+      rows.push([button(state.mode === "paper" ? "Start Paper" : state.settings?.dryRun ? "Start dry run" : "Start LIVE", "start")]);
+    }
     return rows;
+  }
+
+  _resetRows(userId, state) {
+    return this._root(this._config()) === userId && this._ownerSnapshot().owner === "server" &&
+      state.mode === "auto" && state.settings?.dryRun === false ? [[button("Full reset", "reset")]] : [];
+  }
+
+  _menuKeyboard(userId, state, code) {
+    const rows = [...this._controls(state, code), [button("Refresh status", "status"), button("Balance", "balance")], bookButtons()];
+    if (!state.running && !state.autoResumePending && !unresolved(state) && code !== "daily_limit") {
+      rows.push([button("New series", "new")]);
+    }
+    rows.push([button("Strategy", "strategy"), button("Settings", "settings")]);
+    rows.push([button("Help", "help"), ...(this._root(this._config()) === userId ? [button("Admin", "admin")] : [])]);
+    return [...rows, ...this._resetRows(userId, state)];
+  }
+
+  _help(chatId) {
+    return this._panel(chatId, [
+      "Commands: /menu /status /balance /start /stop /new /check /mode paper|auto /strategy [id] /settings field=value",
+      "/ladder shows stakes; /trades shows recent results.",
+      "Stop prevents new entries; it does not close a position.",
+      "Check order books a fill only on Polymarket evidence.",
+      "/settlement checks the final round result. It does not request a start.",
+    ].join("\n"));
   }
 
   async _message({ userId, chatId, text }) {
@@ -373,16 +573,18 @@ class TelegramBot {
       return this._adminCommand(name, params, chatId, config);
     }
     if (name === "/status") return this._status(chatId);
-    if (name === "/balance") return this._status(chatId, true);
-    if (name === "/menu" || name === "/help") return this._reply(chatId, "Choose a control. Trading actions still follow execution ownership and risk checks.", this._menuKeyboard(userId));
+    if (["/balance", "/ladder", "/trades"].includes(name)) return this._status(chatId, name.slice(1));
+    if (name === "/menu") return this._status(chatId, "menu");
+    if (name === "/help") return this._help(chatId);
     if (name === "/start") return this._start(chatId, userId);
     if (name === "/stop") return this._stop(chatId);
     if (name === "/new") return this._newSeries(chatId, userId);
+    if (name === "/settlement") return this._checkSettlement(chatId);
     if (name === "/check") return this._checkOrder(chatId);
     if (name === "/mode") return this._mode(chatId, params[0]);
     if (name === "/strategy") return this._strategy(chatId, params[0]);
     if (name === "/settings") return this._settings(chatId, params);
-    return this._reply(chatId, "Commands: /menu /status /balance /start /stop /new /check /mode paper|auto /strategy [id] /settings field=value");
+    return this._help(chatId);
   }
 
   async _pair(userId, chatId, code) {
@@ -397,7 +599,7 @@ class TelegramBot {
         paired = true;
       });
     } catch { return this._reply(chatId, "Pairing is unavailable; ask the desktop app to create a new code."); }
-    if (paired) return this._reply(chatId, "You are now the root administrator. Use the menu below to control the shared book.", this._menuKeyboard(userId));
+    if (paired) return this._panel(chatId, "You are now the root administrator. Use the menu below to control the shared book.");
     await this._reply(chatId, "Pairing code is invalid, expired, or already used.");
   }
 
@@ -427,12 +629,12 @@ class TelegramBot {
   async _adminCommand(name, params, chatId, config) {
     const userId = params[0] || "";
     if (name === "/requests") {
-      return this._reply(chatId, config.requests.length ? `Pending requests: ${config.requests.map((r) => r.userId).join(", ")}` : "No pending access requests.");
+      return this._panel(chatId, config.requests.length ? `Pending requests: ${config.requests.map((r) => r.userId).join(", ")}` : "No pending access requests.");
     }
-    if (name === "/admins") return this._reply(chatId, `Root administrator: ${this._root(config) || "none"}\nApproved users: ${config.users.join(", ") || "none"}`, config.users.map((id) => [{ text: `Revoke ${id}`, callback_data: `revoke:${id}` }]));
-    if (!/^\d{1,20}$/.test(userId)) return this._reply(chatId, `Usage: ${name} TELEGRAM_USER_ID`);
+    if (name === "/admins") return this._panel(chatId, `Root administrator: ${this._root(config) || "none"}\nApproved users: ${config.users.join(", ") || "none"}`, config.users.map((id) => [{ text: `Revoke ${id}`, callback_data: `revoke:${id}` }]));
+    if (!/^\d{1,20}$/.test(userId)) return this._panel(chatId, `Usage: ${name} TELEGRAM_USER_ID`);
     if (name === "/revoke") {
-      if (userId === this._root(config)) return this._reply(chatId, "The root administrator cannot be revoked here.");
+      if (userId === this._root(config)) return this._panel(chatId, "The root administrator cannot be revoked here.");
       this.store.update((state) => {
         state.users = state.users.filter((id) => id !== userId);
         state.requests = state.requests.filter((r) => r.userId !== userId);
@@ -441,15 +643,15 @@ class TelegramBot {
         state.deadLetters = (state.deadLetters || []).filter((row) => row.chatId !== userId);
         if (!state.deadLetters.length && /^telegram_delivery_permanent_/.test(state.lastError || "")) state.lastError = null;
       });
-      return this._reply(chatId, `Access revoked for ${userId}.`);
+      return this._panel(chatId, `Access revoked for ${userId}.`);
     }
     const approved = name === "/approve";
-    if (!config.requests.some((row) => row.userId === userId)) return this._reply(chatId, "No pending request exists for that user.");
+    if (!config.requests.some((row) => row.userId === userId)) return this._panel(chatId, "No pending request exists for that user.");
     this.store.update((state) => {
       state.requests = state.requests.filter((row) => row.userId !== userId);
       if (approved && userId !== this._root(state) && !state.users.includes(userId)) state.users.push(userId);
     });
-    return this._reply(chatId, approved ? `Approved ${userId}.` : `Denied ${userId}.`);
+    return this._panel(chatId, approved ? `Approved ${userId}.` : `Denied ${userId}.`);
   }
 
   async _callback(callback) {
@@ -459,9 +661,19 @@ class TelegramBot {
     const data = typeof callback.data === "string" ? callback.data : "";
     if (callback.message?.chat?.type !== "private" || !/^\d{1,20}$/.test(userId) || !/^\d{1,20}$/.test(chatId) || chatId !== userId) return;
     const config = this._config();
+    // Acknowledge taps without delaying a Stop or holding up the serialized engine.
+    if (callbackId) void Promise.resolve().then(() => telegramApi(config.token, "answerCallbackQuery",
+      { callback_query_id: callbackId }, REQUEST_TIMEOUT_MS, this.transport)).catch(() => {});
     if (data === "access") return this._requestAccess(userId, chatId);
-    if (!this._approved(config, userId)) return this._reply(chatId, "Access is not approved. Use the access-request button in a private chat.");
+    if (!this._approved(config, userId)) return this._reply(chatId, "Access is not approved. Use the access-request button in a private chat.", [[{ text: "Request access", callback_data: "access" }]]);
     const root = this._root(config);
+    const cancel = /^cancel:([a-f0-9]{24})$/.exec(data);
+    if (cancel) {
+      this.store.update((state) => {
+        state.confirmations = state.confirmations.filter((row) => row.userId !== userId || row.id !== cancel[1]);
+      });
+      return this._panel(chatId, "Confirmation canceled or no longer valid.");
+    }
     if (data.startsWith("strategy:")) return this._strategy(chatId, data.slice(9));
     if (/^mode:(paper|auto)$/.test(data)) return this._mode(chatId, data.slice(5));
     if (/^revoke:\d{1,20}$/.test(data)) {
@@ -475,21 +687,40 @@ class TelegramBot {
       await this._adminCommand(action === "approve" ? "/approve" : "/deny", [target], chatId, config);
       return;
     }
-    const actionMatch = /^action:(status|balance|start|stop|new|check|strategy|settings|admin|requests|users)$/.exec(data);
+    const actionMatch = /^action:(menu|help|status|balance|ladder|trades|start|stop|reset|new|check|settlement|strategy|settings|admin|requests|users)$/.exec(data);
     if (actionMatch) {
       const action = actionMatch[1];
       if (["admin", "requests", "users"].includes(action) && root !== userId) return this._reply(chatId, "Only the root administrator can manage access.");
-      if (action === "status") return this._status(chatId);
-      if (action === "balance") return this._status(chatId, true);
+      // Only update navigation panels. Never overwrite a trade, warning or confirmation.
+      const keys = callback.message.reply_markup?.inline_keyboard?.flat() || [];
+      const messageId = callback.message.message_id;
+      const editable = Number.isSafeInteger(messageId) && messageId > 0;
+      if (["status", "balance", "menu", "ladder", "trades"].includes(action)) {
+        const panel = keys.some(key => key.callback_data === "action:balance");
+        return this._status(chatId, action, editable && panel ? messageId : null);
+      }
+      if (action === "help") return this._help(chatId);
       if (action === "start") return this._start(chatId, userId);
       if (action === "stop") return this._stop(chatId);
+      if (action === "reset") {
+        if (root !== userId || this._ownerSnapshot().owner !== "server") return;
+        const state = await this._call("snapshot");
+        if (!this._resetRows(userId, state).length) return;
+        const text = this._russian()
+          ? "Остановить торговлю и автозапуск, отменить ордер Vespera и продать позицию бота по рыночным ценам? Возможен убыток. Лестница сбросится только после сверки. Подтвердите за 60 секунд."
+          : "Stop trading and auto-resume, cancel Vespera’s order and sell its position at market prices? Losses are possible. The ladder resets only after verification. Confirm within 60 seconds.";
+        return this._confirm(chatId, userId, state, "emergency_reset", text, "Stop and sell");
+      }
       if (action === "new") return this._newSeries(chatId, userId);
-      if (action === "check") return this._checkOrder(chatId);
+      if (action === "settlement") return this._checkSettlement(chatId);
+      if (action === "check") {
+        const retry = keys.some(key => key.callback_data === data && key.text?.endsWith(this._say("Retry check")));
+        return this._checkOrder(chatId, editable && retry ? messageId : null);
+      }
       if (action === "strategy") return this._strategy(chatId);
       if (action === "settings") return this._settings(chatId, []);
-      if (action === "admin") return this._reply(chatId, "Administrator tools", [
+      if (action === "admin") return this._panel(chatId, "Administrator tools", [
         [{ text: "Requests", callback_data: "action:requests" }, { text: "Approved users", callback_data: "action:users" }],
-        [{ text: "Status", callback_data: "action:status" }],
       ]);
       if (action === "requests") return this._adminCommand("/requests", [], chatId, config);
       return this._adminCommand("/admins", [], chatId, config);
@@ -500,7 +731,7 @@ class TelegramBot {
     const owner = this._ownerSnapshot();
     let snapshot;
     try { snapshot = await this._call("snapshot"); }
-    catch { return this._reply(chatId, "Confirmation could not be checked; request a new one."); }
+    catch { return this._panel(chatId, "Confirmation could not be checked; request a new one."); }
     let confirmation = null;
     this.store.update((state) => {
       if (!this._approved(state, userId)) return;
@@ -510,17 +741,24 @@ class TelegramBot {
       const currentOwner = this._ownerSnapshot();
       if (row.owner !== owner.owner || row.ownerEpoch !== owner.epoch || row.ownerActive !== owner.active ||
           currentOwner.owner !== owner.owner || currentOwner.epoch !== owner.epoch || currentOwner.active !== owner.active ||
-          row.fingerprint !== this._riskFingerprint(snapshot)) return;
-      if (snapshot.running || snapshot.liveBet || snapshot.paper?.openBet || snapshot.orderPending) return;
-      if (row.action === "live_start" && (snapshot.mode !== "auto" || snapshot.settings?.dryRun !== false || snapshot.risk?.halted)) return;
+          row.fingerprint !== this._riskFingerprint(snapshot, row.action)) return;
+      if (row.action === "emergency_reset") {
+        if (this._root(state) !== userId || owner.owner !== "server" ||
+            snapshot.mode !== "auto" || snapshot.settings?.dryRun !== false) return;
+        confirmation = row;
+        state.confirmations = []; // also invalidate any outstanding LIVE start
+        return;
+      }
+      if (snapshot.running || snapshot.autoResumePending) return;
+      if (row.action === "live_start") {
+        if (snapshot.mode !== "auto" || snapshot.settings?.dryRun !== false || blockedSeries(snapshot)) return;
+        if (unresolved(snapshot) && !canArmResume(snapshot)) return;
+      } else if (row.action !== "new_series" || unresolved(snapshot)) return;
       confirmation = row;
       state.confirmations.splice(index, 1);
     });
-    if (!confirmation) return this._reply(chatId, "Confirmation expired, settings changed, access was revoked, or execution is no longer safe. Request a new confirmation.");
-    await this._control(chatId, confirmation.action, confirmation);
-    if (callbackId) {
-      try { await telegramApi(this._config().token, "answerCallbackQuery", { callback_query_id: callbackId }, REQUEST_TIMEOUT_MS, this.transport); } catch { /* not part of command success */ }
-    }
+    if (!confirmation) return this._panel(chatId, "Confirmation expired, settings changed, access was revoked, or execution is no longer safe. Request a new confirmation.");
+    await this._control(chatId, confirmation.action);
   }
 
   _requireServer() {
@@ -532,38 +770,73 @@ class TelegramBot {
     return false;
   }
 
-  async _status(chatId, balanceOnly = false) {
+  async _status(chatId, page = "status", editId = null) {
     if (!this._requireServer()) return this._serverOnly(chatId);
-    const state = await this._call("snapshot");
-    if (balanceOnly) return this._reply(chatId, balanceLines(state).join("\n"));
+    let state;
+    try { state = await this._call("snapshot"); }
+    catch { return this._panel(chatId, "Unable to read status. Check the executor and refresh."); }
+    if (!state || state.serverStateMissing) return this._panel(chatId, "Unable to read status. Check the executor and refresh.");
+    const code = diagnosis(state);
+    if (["ladder", "trades", "balance"].includes(page)) {
+      const rows = [...this._controls(state, code, false), bookButtons()];
+      if (page === "balance") return this._panel(chatId, balanceLines(state).join("\n"), [[button("Refresh balance", "balance")], ...rows], editId);
+      const lines = page === "ladder" ? ladderLines(state, this._russian()) : tradeLines(state, this._russian());
+      lines.splice(1, 0, `Mode: ${state.mode}${state.mode === "auto" && state.settings?.dryRun ? " (dry run)" : ""}`);
+      rows.push([button("Balance", "balance")]);
+      return this._panel(chatId, lines.join("\n"), rows, editId);
+    }
+    const status = code === "stopped" ? "stopped" : state.status || "unknown";
+    const settings = state.settings || {};
     const open = state.liveBet || state.paper?.openBet;
-    const text = [
-      `Execution: ${this._ownerSnapshot().owner === "local" ? "desktop" : "server"} · ${state.status || "unknown"} · ${state.running ? "running" : "stopped"}`,
-      `Mode: ${state.mode}${state.settings?.dryRun && state.mode === "auto" ? " (dry run)" : ""}`,
+    const lines = [
+      `Execution: ${this._ownerSnapshot().owner === "local" ? "desktop" : "server"} · ${status} · ${state.running ? "running" : state.autoResumePending ? "waiting" : "stopped"}`,
+      ...this._details(state, code),
+      "",
+      ...(state.mode === "auto" && settings.dryRun === false ? ["Live orders use real money."] : []),
+      ...(state.pairLabel ? [`Market: ${state.pairLabel}`] : []),
+      `Mode: ${state.mode}${settings.dryRun && state.mode === "auto" ? " (dry run)" : ""}`,
       `Strategy: ${state.strategyName || state.strategyId || "unknown"}`,
       ...balanceLines(state),
-      `Series: step ${state.risk?.step ?? "?"}/${state.risk?.maxSteps ?? "?"} · loss $${state.risk?.seriesLossUsd ?? "?"}`,
-      `Position: ${open ? `${open.side || "?"} $${open.sizeUsd || "?"}` : "none"}`,
-      `Pause: ${state.pauseReason || (state.risk?.halted ? "risk halt" : "none")}`,
-    ].join("\n");
-    return this._reply(chatId, text);
+      seriesLine(state.risk),
+      `Base stake: $${settings.baseUsd ?? "?"} · series loss limit ${limit(settings.maxSeriesLossUsd)}`,
+      `Today: ${state.todayPnl == null ? "?" : "$" + state.todayPnl} · daily loss limit ${limit(settings.dailyLossLimitUsd)}`,
+      state.orderPending && !open ? (this._russian() ? "Позиция: не подтверждена" : "Position: unconfirmed")
+        : `Position: ${open ? `${open.side || "?"} $${open.sizeUsd ?? "?"}` : "none"}`,
+      `Snapshot: ${new Date(this.now()).toISOString().slice(0, 19).replace("T", " ")} UTC`,
+    ];
+    const rows = page === "menu" ? this._menuKeyboard(chatId, state, code) : [
+      ...this._controls(state, code), bookButtons(), [button("Balance", "balance")], ...this._resetRows(chatId, state), navigation(),
+    ];
+    return this._reply(chatId, lines.join("\n"), rows, editId);
+  }
+
+  _confirm(chatId, userId, state, action, text, label) {
+    const id = crypto.randomBytes(12).toString("hex");
+    const owner = this._ownerSnapshot();
+    this.store.update((config) => {
+      config.confirmations = config.confirmations.filter((row) =>
+        row.expiresAt > this.now() && (row.userId !== userId || row.action !== action)).slice(-19);
+      config.confirmations.push({ id, userId, action, expiresAt: this.now() + CONFIRMATION_TTL_MS,
+        owner: owner.owner, ownerEpoch: owner.epoch, ownerActive: owner.active, fingerprint: this._riskFingerprint(state, action) });
+    });
+    return this._reply(chatId, text, [
+      [{ text: label, callback_data: `confirm:${id}`, style: ["live_start", "emergency_reset"].includes(action) ? "danger" : "primary" }],
+      [{ text: "Cancel", callback_data: `cancel:${id}` }],
+    ]);
   }
 
   async _start(chatId, userId) {
     if (!this._requireServer()) return this._serverOnly(chatId);
     const state = await this._call("snapshot");
-    if (state.running) return this._reply(chatId, "Trading is already running.");
-    if (state.liveBet || state.paper?.openBet || state.orderPending) return this._reply(chatId, "Start refused while a position or order is unresolved.");
-    if (state.risk?.halted) return this._reply(chatId, "Start refused by the risk halt. Reconcile any unknown order or use New series only when the engine permits it.");
+    if (state.running) return this._panel(chatId, "Trading is already running.", [[button("Stop", "stop")]]);
+    const code = diagnosis(state);
+    if (state.autoResumePending || blockedSeries(state) || code === "daily_limit" || (unresolved(state) && !canArmResume(state))) {
+      return this._panel(chatId, ["Start refused.", ...this._details(state, code)].join("\n"), this._controls(state, code));
+    }
     if (state.mode === "auto" && !state.settings?.dryRun) {
-      const id = crypto.randomBytes(12).toString("hex");
-      const owner = this._ownerSnapshot();
-      this.store.update((config) => {
-        config.confirmations = config.confirmations.filter((row) => row.expiresAt > this.now()).slice(-19);
-        config.confirmations.push({ id, userId, action: "live_start", expiresAt: this.now() + CONFIRMATION_TTL_MS,
-          owner: owner.owner, ownerEpoch: owner.epoch, ownerActive: owner.active, fingerprint: this._riskFingerprint(state) });
-      });
-      return this._reply(chatId, `Real-money start requested for ${state.strategyName || state.strategyId || "current strategy"} · base stake $${state.settings?.baseUsd ?? "?"} · max stake $${Number(state.settings?.maxStakeUsd) > 0 ? state.settings.maxStakeUsd : "unlimited"}. Confirm within 60 seconds.`, [[{ text: "Confirm LIVE start", callback_data: `confirm:${id}` }]]);
+      const text = `Real-money start requested for ${state.strategyName || state.strategyId || "current strategy"} · base stake $${state.settings?.baseUsd ?? "?"} · max stake $${Number(state.settings?.maxStakeUsd) > 0 ? state.settings.maxStakeUsd : "unlimited"}. Confirm within 60 seconds.`;
+      return this._confirm(chatId, userId, state, "live_start", state.finalPending
+        ? text + "\nNo immediate start. Resume only after a confirmed result and safety checks." : text, "Confirm LIVE start");
     }
     return this._control(chatId, "paper_start");
   }
@@ -572,27 +845,53 @@ class TelegramBot {
     if (!this._requireServer()) return this._serverOnly(chatId);
     const state = await this._call("stop");
     this.host.setTelegramDesiredRunning?.(false);
-    return this._reply(chatId, `Stopped. Current status: ${state.status || "stopped"}.`);
+    this.store.update((config) => {
+      config.confirmations = config.confirmations.filter((row) => row.action !== "live_start");
+    });
+    const lines = [`Stopped. Current status: ${state.status || "stopped"}.`];
+    if (unresolved(state) || state.pauseReason) lines.push(...this._details(state, diagnosis(state)));
+    return this._panel(chatId, lines.join("\n"));
+  }
+
+  async _checkSettlement(chatId) {
+    if (!this._requireServer()) return this._serverOnly(chatId);
+    let result;
+    try { result = await this._call("reconcileFinalSettlement"); }
+    catch { return this._panel(chatId, "Settlement check failed. Review it in the desktop app."); }
+    if (result?.ok) return this._panel(chatId, "Final result confirmed. Refresh status to check trading.");
+    if (result?.reason === "no_final_settlement_pending") return this._panel(chatId, "No result awaiting settlement.");
+    if (result?.reason === "final_settlement_pending") return this._panel(chatId, this._guidance("final_settlement_pending"));
+    return this._panel(chatId, this._guidance(result?.reason === "persistence_failed" ? "checkpoint_failed" : "final_settlement_failed"));
   }
 
   // Reconcile an order whose outcome is unknown against Polymarket's confirmed trades.
   // Nothing is booked on a guess: without venue proof the order stays pending.
-  async _checkOrder(chatId) {
+  async _checkOrder(chatId, editId = null) {
     if (!this._requireServer()) return this._serverOnly(chatId);
-    const ru = (this.host?.engine?.settings?.locale || this.host?.store?.value?.locale) === "ru";
+    const ru = this._russian();
     let result;
     try { result = await this._call("reconcilePendingOrder"); }
     catch (error) { result = { ok: false, reason: error?.code || "inspection_failed" }; }
-    if (result?.reason === "no_pending_order") return this._reply(chatId, ru ? "Неразобранных ордеров нет." : "No unresolved order.");
+    if (result?.reason === "no_pending_order") return this._panel(chatId, ru ? "Неразобранных ордеров нет." : "No unresolved order.");
     if (result?.reason === "canceled_unfilled") {
-      return this._reply(chatId, ru
+      return this._panel(chatId, ru
         ? "Polymarket подтвердил отмену ордера без исполнения. Откройте Vespera на компьютере, проверьте ордер и подтвердите его снятие. Торговля не возобновится автоматически."
         : "Polymarket confirmed the order was canceled without a fill. Open Vespera on the desktop, inspect the order, and confirm Release canceled order. Trading will not resume automatically.");
     }
     if (!result?.ok) {
-      return this._reply(chatId, ru
-        ? `Ордер ${result?.clientOrderId || ""} пока не подтверждён Polymarket (${result?.reason || "unknown"}). Ничего не записано; повторите позже.`
-        : `Order ${result?.clientOrderId || ""} is not confirmed by Polymarket yet (${result?.reason || "unknown"}). Nothing was booked; try again later.`);
+      const unproven = ["order_fill_unproven", "not_found", "not_filled"].includes(result?.reason);
+      const title = unproven
+        ? (ru ? "⏳ Polymarket пока не подтвердил исполнение." : "⏳ Polymarket has not confirmed a fill yet.")
+        : (ru ? "⚠️ Не удалось сверить ордер." : "⚠️ Could not verify the order.");
+      const note = ru ? "Не отправляйте ордер повторно. Сверьте историю сделок в Polymarket и повторите проверку позже."
+        : "Do not resubmit. Check your Polymarket trade history and retry verification later.";
+      return this._panel(chatId, [title, note, result?.clientOrderId].filter(Boolean).join("\n"),
+        [[button("Retry check", "check")]], editId);
+    }
+    if (result?.ok && result?.kind === "canceled_unfilled") {
+      return this._panel(chatId, ru
+        ? "Polymarket подтвердил: ордер не был исполнен (в закрытом раунде нет сделок по нему). Блокировка снята. Нажмите «Обновить» и Start, чтобы возобновить торговлю."
+        : "Polymarket confirmed the order never filled (no trades in the closed round). The lock is released. Press Refresh and Start to resume trading.");
     }
     const fill = result.fill || {};
     const shares = Number(fill.shares);
@@ -601,55 +900,66 @@ class TelegramBot {
     const what = Number.isFinite(shares) && Number.isFinite(amount)
       ? `${fill.side || ""} ${shares.toFixed(2)} @ ${Number.isFinite(price) ? price.toFixed(2) : "?"} ($${amount.toFixed(2)})`.trim()
       : (result.clientOrderId || "");
-    const status = result.state?.status || "";
-    return this._reply(chatId, ru
-      ? `Ордер подтверждён Polymarket: ${what}. Запись восстановлена${status ? `, статус: ${status}` : ""}. Итог раунда записывается по данным Polymarket; затем можно нажать «Старт».`
-      : `Order confirmed by Polymarket: ${what}. Booked${status ? `, status: ${status}` : ""}. The round result is recorded from Polymarket; then press Start.`);
+    const details = result.state ? this._details(result.state, diagnosis(result.state)) : [];
+    return this._panel(chatId, [ru
+      ? `Ордер подтверждён Polymarket: ${what}. Запись восстановлена.`
+      : `Order confirmed by Polymarket: ${what}. Booked.`, ...details].join("\n"));
   }
 
   async _newSeries(chatId, userId) {
     if (!this._requireServer()) return this._serverOnly(chatId);
     const state = await this._call("snapshot");
-    if (state.running || state.liveBet || state.paper?.openBet || state.orderPending) return this._reply(chatId, "Stop trading and finish or reconcile any open position/order before starting a new series.");
-    const id = crypto.randomBytes(12).toString("hex");
-    const owner = this._ownerSnapshot();
-    this.store.update((config) => {
-      config.confirmations = config.confirmations.filter((row) => row.expiresAt > this.now()).slice(-19);
-      config.confirmations.push({ id, userId, action: "new_series", expiresAt: this.now() + CONFIRMATION_TTL_MS,
-        owner: owner.owner, ownerEpoch: owner.epoch, ownerActive: owner.active, fingerprint: this._riskFingerprint(state) });
-    });
-    return this._reply(chatId, "A new series resets the current loss progression; daily losses and unknown-order locks remain. Confirm within 60 seconds.", [[{ text: "Confirm new series", callback_data: `confirm:${id}` }]]);
+    if (state.running || state.autoResumePending || unresolved(state)) {
+      const code = diagnosis(state);
+      return this._panel(chatId, ["New series unavailable.", "Stop trading and finish or reconcile any open position/order before starting a new series.",
+        ...this._details(state, code)].join("\n"), this._controls(state, code));
+    }
+    return this._confirm(chatId, userId, state, "new_series", "A new series resets the current loss progression; daily losses and unknown-order locks remain. Confirm within 60 seconds.", "Confirm new series");
   }
 
   async _mode(chatId, value) {
     if (!this._requireServer()) return this._serverOnly(chatId);
-    if (!value || !["paper", "auto"].includes(value.toLowerCase())) return this._reply(chatId, "Usage: /mode paper|auto. Selecting Auto does not start trading.");
+    if (!value || !["paper", "auto"].includes(value.toLowerCase())) return this._panel(chatId, "Usage: /mode paper|auto. Selecting Auto does not start trading.");
     try {
       const state = await this._call("setMode", [value.toLowerCase()]);
-      return this._reply(chatId, `Mode selected: ${state.mode}. Trading was not started.`);
-    } catch (error) { return this._reply(chatId, `Mode unchanged: ${error.code || "settings_locked"}.`); }
+      if (state.mode !== value.toLowerCase()) return this._panel(chatId, "Mode switch blocked. Check the current position and orders.");
+      if (state.running) return this._status(chatId);
+      return this._panel(chatId, `Mode selected: ${state.mode}. Trading was not started.`, this._controls(state, diagnosis(state)));
+    } catch (error) { return this._panel(chatId, `Mode unchanged: ${error.code || "settings_locked"}.`); }
   }
 
   async _strategy(chatId, id) {
     if (!this._requireServer()) return this._serverOnly(chatId);
     const state = await this._call("snapshot");
-    if (!id) return this._reply(chatId, `Strategy: ${state.strategyId}\nAvailable: ${(state.strategies || []).map((item) => item.id).join(", ")}`, (state.strategies || []).filter((item) => typeof item.id === "string" && Buffer.byteLength(`strategy:${item.id}`) <= 64).map((item) => [{ text: item.name || item.id, callback_data: `strategy:${item.id}` }]));
-    if (!(state.strategies || []).some((item) => item.id === id)) return this._reply(chatId, "Unknown strategy. Use /strategy to list available strategies.");
+    if (!id) return this._panel(chatId, `Strategy: ${state.strategyId}\nAvailable: ${(state.strategies || []).map((item) => item.id).join(", ")}`, (state.strategies || []).filter((item) => typeof item.id === "string" && Buffer.byteLength(`strategy:${item.id}`) <= 64).map((item) => [{ text: item.name || item.id, callback_data: `strategy:${item.id}` }]));
+    if (!(state.strategies || []).some((item) => item.id === id)) return this._panel(chatId, "Unknown strategy. Use /strategy to list available strategies.");
     try {
       const result = await this._call("setStrategy", [id]);
-      return this._reply(chatId, `Strategy selected: ${result.strategyId || id}.`);
-    } catch (error) { return this._reply(chatId, `Strategy unchanged: ${error.code || "settings_locked"}.`); }
+      return this._panel(chatId, `Strategy selected: ${result.strategyId || id}.`);
+    } catch (error) { return this._panel(chatId, `Strategy unchanged: ${error.code || "settings_locked"}.`); }
   }
 
   async _settings(chatId, params) {
     if (!this._requireServer()) return this._serverOnly(chatId);
-    if (!params.length) return this._reply(chatId, `Editable: ${[...LIVE_SETTINGS].join(", ")}. Format: /settings field=value`, [[{ text: "Paper", callback_data: "mode:paper" }, { text: "Auto", callback_data: "mode:auto" }]]);
+    if (!params.length) {
+      const state = await this._call("snapshot");
+      const settings = state.settings || {};
+      const lines = [
+        `Mode: ${state.mode}${settings.dryRun && state.mode === "auto" ? " (dry run)" : ""}`,
+        `Base stake: $${settings.baseUsd ?? "?"} · series loss limit ${limit(settings.maxSeriesLossUsd)}`,
+        `Today: ${state.todayPnl == null ? "?" : "$" + state.todayPnl} · daily loss limit ${limit(settings.dailyLossLimitUsd)}`,
+        ...(state.settingsLocked ? ["Settings locked by an order, position or series."] : []),
+        `Editable: ${[...LIVE_SETTINGS].join(", ")}. Format: /settings field=value`,
+        "Usage: /mode paper|auto. Selecting Auto does not start trading.",
+      ];
+      return this._panel(chatId, lines.join("\n"), [[{ text: "Paper", callback_data: "mode:paper" }, { text: "Auto", callback_data: "mode:auto" }]]);
+    }
     const patch = {};
     for (const item of params) {
       const split = item.indexOf("=");
-      if (split < 1) return this._reply(chatId, "Use field=value for each setting.");
+      if (split < 1) return this._panel(chatId, "Use field=value for each setting.");
       const field = item.slice(0, split);
-      if (!LIVE_SETTINGS.has(field)) return this._reply(chatId, `Setting is not remotely editable: ${field}.`);
+      if (!LIVE_SETTINGS.has(field)) return this._panel(chatId, `Setting is not remotely editable: ${field}.`);
       patch[field] = parseSetting(item.slice(split + 1));
     }
     const { normalizeSettings } = require("../shared/settings");
@@ -658,29 +968,67 @@ class TelegramBot {
       const validated = normalizeSettings(patch, snapshot.settings, { strict: true });
       const result = await this._call("saveSettings", [validated]);
       if (result?.ok === false) throw Object.assign(new Error(result.reason || "invalid_settings"), { code: result.reason || "invalid_settings", field: result.field });
-      return this._reply(chatId, "Settings saved using the shared strict validator. Existing position/series locks still apply.");
-    } catch (error) { return this._reply(chatId, `Settings unchanged: ${error.code || "invalid_settings"}${error.field ? ` (${error.field})` : ""}.`); }
+      return this._panel(chatId, "Settings saved using the shared strict validator. Existing position/series locks still apply.");
+    } catch (error) { return this._panel(chatId, `Settings unchanged: ${error.code || "invalid_settings"}${error.field ? ` (${error.field})` : ""}.`); }
+  }
+
+  async _emergencyReset(chatId) {
+    const ru = this._russian();
+    let result;
+    try {
+      try { this.host.setTelegramDesiredRunning(false); }
+      catch (error) {
+        // Even a failed persistence write must inhibit new signals.
+        await this._call("stop");
+        throw error;
+      }
+      result = await this.host.emergencyReset();
+    } catch {
+      return this._panel(chatId, ru ? "Сброс не подтверждён. Проверьте статус и сделки в Polymarket."
+        : "Reset not confirmed. Check status and Polymarket trades.");
+    }
+    if (result?.ok) return this._panel(chatId, ru
+      ? "Торговля остановлена. Открытых позиций Vespera нет. Лестница сброшена, дневной результат сохранён."
+      : "Trading stopped. No open Vespera position. Ladder reset; daily result preserved.");
+    const reasons = {
+      pending: ["Исход ордера не подтверждён. Не повторяйте ордер.", "Order unverified. Do not resubmit."],
+      partial: ["Продана только часть позиции. Остаток открыт.", "Partial sale. The remainder is still open."],
+      sale_failed: ["Продажа не подтверждена. Проверьте позицию в Polymarket.", "Sale not confirmed. Check the position on Polymarket."],
+      settlement: ["Раунд завершён. Проверьте расчёт.", "Round closed. Check settlement."],
+      execution_busy: ["Операция ещё не завершена. Обновите статус.", "Operation unfinished. Refresh status."],
+    };
+    const reason = reasons[result?.reason] || reasons.execution_busy;
+    const rows = result?.reason === "pending" ? [[button("Check order", "check")]]
+      : result?.reason === "settlement" ? [[button("Check settlement", "settlement")]] : [];
+    return this._panel(chatId, (ru ? "Торговля остановлена. Лестница не сброшена. " :
+      "Trading stopped. Ladder not reset. ") + reason[ru ? 0 : 1], rows);
   }
 
   async _control(chatId, action) {
     if (!this._requireServer()) return this._serverOnly(chatId);
     try {
+      if (action === "emergency_reset") return this._emergencyReset(chatId);
       if (action === "paper_start" || action === "live_start") {
         const result = await this._call("start", [{ confirmLive: action === "live_start" }]);
         if (result?.ok) {
           this.host.setTelegramDesiredRunning?.(true);
-          return this._reply(chatId, "Trading start accepted. Check /status for the current state.");
+          return this._panel(chatId, "Trading start accepted. Check /status for the current state.", [[button("Stop", "stop")], bookButtons()]);
         }
-        return this._reply(chatId, `Start refused: ${result?.reason || "engine_refused"}.`);
+        if (reasonCode(result?.reason) === "final_settlement_pending" && result.autoResumePending === true) {
+          this.host.setTelegramDesiredRunning?.(true);
+          return this._panel(chatId, ["Start after settlement requested.", ...this._details(result, "final_settlement_pending")].join("\n"),
+            [[button("Stop auto-resume", "stop")]]);
+        }
+        return this._panel(chatId, ["Start refused.", this._guidance(reasonCode(result?.reason))].join("\n"));
       }
       if (action === "new_series") {
         const snapshot = await this._call("snapshot");
-        if (snapshot.running || snapshot.liveBet || snapshot.paper?.openBet || snapshot.orderPending) return this._reply(chatId, "New series refused: trading is active or a position/order is unresolved.");
+        if (snapshot.running || snapshot.autoResumePending || unresolved(snapshot)) return this._panel(chatId, "New series refused: trading is active or a position/order is unresolved.");
         await this._call("confirmLot", [snapshot.settings.baseUsd, { resetSeries: true }]);
-        return this._reply(chatId, "New series confirmed. Daily loss totals and unknown-order protections were preserved.");
+        return this._panel(chatId, "New series confirmed. Daily loss totals and unknown-order protections were preserved.");
       }
     } catch (error) {
-      return this._reply(chatId, `Action refused: ${error.code || "engine_error"}.`);
+      return this._panel(chatId, `Action refused: ${error.code || "engine_error"}.`);
     }
   }
 
@@ -693,17 +1041,31 @@ class TelegramBot {
     let text = null;
     const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
     if (event.type === "signal") text = `Opening signal: ${payload.signal || payload.side || "?"} · $${payload.size ?? "?"}${payload.paper ? " · Paper" : ""}`;
-    if (event.type === "order") text = `Order update: ${payload.side || "?"} · $${payload.sizeUsd || "?"} · ${payload.status || payload.orderStatus || "unknown status"}${payload.price ? ` @ ${payload.price}` : ""}${payload.feeUsd ? ` · fee $${payload.feeUsd}` : ""}`;
+    if (event.type === "order") text = `Order update: ${payload.side || "?"} · $${payload.sizeUsd || "?"} · ${payload.status || payload.orderStatus || "unknown status"}${(payload.price ?? payload.entryPrice) ? ` @ ${payload.price ?? payload.entryPrice}` : ""}${payload.feeUsd ? ` · fee $${payload.feeUsd}` : ""}`;
     if (event.type === "settled") text = `Settlement: ${payload.side || "?"} · ${payload.status || "unknown"} · net P&L $${payload.pnl ?? payload.netPnl ?? "?"} · fee $${payload.feeUsd ?? "?"}`;
-    if (event.type === "halt") text = `Risk halt: ${payload.reason || "execution halted"}. Review the desktop/server state; Telegram cannot clear safety locks.`;
-    if (event.type === "status") {
-      const status = typeof event.payload === "string" ? event.payload : payload.status;
-      if (["paused", "halt", "daily_limit", "stopped"].includes(status)) {
-        text = `Execution status: ${status || "changed"}${payload.pauseReason ? ` · ${payload.pauseReason}` : ""}`;
+    let keyboard;
+    if (event.type === "order" || event.type === "settled") {
+      keyboard = [bookButtons(), navigation()];
+      if (event.state?.running && !blockedSeries(event.state)) keyboard.unshift([button("Stop", "stop")]);
+      if (event.state?.risk) {
+        text += `\nMode: ${event.state.mode}${event.state.mode === "auto" && event.state.settings?.dryRun ? " (dry run)" : ""}`;
+        text += "\n" + seriesLine(event.state.risk);
+      }
+    }
+    if (event.type === "status" || event.type === "halt") {
+      // Engine status payloads are strings. Their matching snapshot, not a later
+      // engine read, carries the pause cause and the intent to resume.
+      const status = event.type === "halt" ? "halt" : typeof event.payload === "string" ? event.payload : payload.status;
+      const state = { ...(event.state || payload), status };
+      if (["paused", "halt", "daily_limit", "stopped"].includes(status) || (status === "waiting_settlement" && state.running === false)) {
+        const code = event.type === "halt" ? "halted" : diagnosis(state);
+        if (status === "halt" && code === "stopped") return; // stale status after a lot reset
+        text = [`Execution status: ${status}`, ...this._details(state, code)].join("\n");
+        keyboard = [...this._controls(state, code, false), navigation()];
         this._stopAnnounced = true;
-      } else if (this._stopAnnounced && ["watching", "order_sent", "waiting_settlement"].includes(status)) {
-        // The last word must not be «stopped» when trading went on: a Start, or the resume after a settlement.
+      } else if (this._stopAnnounced && state.running !== false && ["watching", "order_sent", "order_live", "waiting_settlement"].includes(status)) {
         text = "Execution status: running";
+        keyboard = [[button("Stop", "stop")], navigation()];
         this._stopAnnounced = false;
       }
     }
@@ -711,7 +1073,10 @@ class TelegramBot {
       const setup = payload.setup;
       text += `\nSetup: ${String(setup.name || "Custom").slice(0, 80)}${setup.version != null ? ` · v${setup.version}` : ""}${setup.modified ? " · modified" : ""} · ${String(setup.fingerprint || "").slice(0, 12)}`;
     }
-    if (text) for (const recipient of recipients) this._reply(recipient, text);
+    if (text) for (const recipient of recipients) {
+      const reset = event.type === "status" && event.state ? this._resetRows(recipient, event.state) : [];
+      this._reply(recipient, text, reset.length ? [...(keyboard || []), ...reset] : keyboard);
+    }
   }
 
   notifyDesktop(connected) {
@@ -738,8 +1103,9 @@ class TelegramBot {
     this.flushing = true;
     this.outboxController = new AbortController();
     try {
-      await telegramApi(config.token, "sendMessage", {
+      await telegramApi(config.token, job.editId ? "editMessageText" : "sendMessage", {
         chat_id: job.chatId,
+        ...(job.editId ? { message_id: job.editId } : {}),
         text: job.text,
         ...(job.keyboard ? { reply_markup: { inline_keyboard: job.keyboard } } : {}),
       }, REQUEST_TIMEOUT_MS, this.transport, this.outboxController.signal);
@@ -751,6 +1117,11 @@ class TelegramBot {
       this.store.update((state) => {
         const current = state.outbox.find((item) => item.id === job.id);
         if (!current) return;
+        if (job.editId && error.status === 400) {
+          // Telegram can no longer edit the original. Deliver the screen as a new message.
+          delete current.editId;
+          return;
+        }
         if (error.permanent || (error.status >= 400 && error.status < 500 && error.status !== 429)) {
           state.outbox = state.outbox.filter((item) => item.id !== job.id);
           state.deadLetters = (state.deadLetters || []).filter((item) => item.id !== job.id);

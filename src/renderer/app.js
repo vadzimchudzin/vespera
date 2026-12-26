@@ -439,7 +439,7 @@
       title = t("logVenueFailure");
       detail = `${row.count} \u00b7 ${row.reason || ""}`;
     } else if (type === "connect") {
-      title = row.ready ? t("connectReady") : t("connectNotReady");
+      title = !row.ready ? t("connectNotReady") : t(String(row.checks).includes(":warn") ? "connectWarnings" : "connectReady");
     } else if (type === "start_refused") {
       title = t("logStartRefused");
       detail = `${reasonText(row.reason)}${row.country ? ` (${row.country})` : ""}`;
@@ -575,7 +575,9 @@
     if (lamp) {
       lamp.dataset.status = snap.status;
       lamp.dataset.on = snap.running ? "1" : "0";
-      lamp.title = statusLabel(snap.status) + (snap.pauseReason ? ` \u2014 ${snap.pauseReason}` : "");
+      lamp.title = snap.autoResumePending
+        ? t(snap.finalPending ? "waitingForFinal" : "waitingForVenue")
+        : statusLabel(snap.status) + (snap.pauseReason ? ` \u2014 ${snap.pauseReason}` : "");
     }
     const feedBadge = $("feedBadge");
     if (feedBadge) {
@@ -610,8 +612,9 @@
     const pnl = Number(snap.todayPnl);
     $("pnl").textContent = `${pnl >= 0 ? "+" : ""}$${pnl.toFixed(2)}`;
     $("pnl").style.color = pnl > 0 ? "var(--pos)" : pnl < 0 ? "var(--neg)" : "var(--ink)";
-    $("btnRun").textContent = snap.running ? t("stop") : t("start");
-    $("btnRun").classList.toggle("stop", snap.running);
+    const canStop = snap.running || snap.autoResumePending;
+    $("btnRun").textContent = canStop ? t("stop") : t("start");
+    $("btnRun").classList.toggle("stop", Boolean(canStop));
     document.querySelectorAll("#modeSeg button").forEach((b) => {
       b.classList.toggle("on", b.dataset.mode === snap.mode);
     });
@@ -2711,7 +2714,7 @@
         reconciliationBusy(true);
         try {
           const result = await window.vespera.reconcileFinalSettlement();
-          showReconciliation(result.ok ? t("finalSettlementReady") : result.reason === "no_final_settlement_pending" ? t("finalSettlementNone") : `${t("reconciliationBlocked")} ${result.reason || "pending"}`);
+          showReconciliation(result.ok ? t("finalSettlementReady") : result.reason === "no_final_settlement_pending" ? t("finalSettlementNone") : reasonText(result.reason || "final_settlement_pending"));
           renderSnap(await window.vespera.snapshot());
         } catch { showReconciliation(`${t("reconciliationBlocked")} unavailable`); }
         finally { reconciliationBusy(false); }
@@ -2807,7 +2810,10 @@
           },
           walletType: {
             ok: () => [`${t("walletType")}: ${esc(typeName(c.used))}`, ""],
-            warn: () => [`${t("walletType")}: ${esc(typeName(c.used))}`, `${t("walletTypeMismatch")}: ${esc(typeName(c.detected))}`],
+            warn: () => [`${t("walletType")}: ${esc(typeName(c.used))}`, c.reason === "deposit_wallet_authorization_unverified"
+              ? t("walletUnverified") : `${t("walletTypeMismatch")}: ${esc(typeName(c.detected))}`],
+            fail: () => [`${t("walletType")}: ${esc(typeName(c.used))}`, c.reason === "wallet_key_type_mismatch"
+              ? `${t("walletTypeMismatch")}: ${esc(typeName(c.detected))}` : reasonOf(c)],
           },
           clobKeys: {
             ok: () => [c.source === "manual" ? t("chkKeysManual") : t("chkKeysDerived"), ""],
@@ -2858,8 +2864,10 @@
           bal && (bal.status === "fail" || bal.status === "warn")
             ? `<button type="button" class="ghost dep-fund" id="btnFund">${t("depFund")}</button>`
             : "";
+        const warning = res.checks.some(c => c.status === "warn");
+        const heading = !res.ready ? "connectNotReady" : warning ? "connectWarnings" : "connectReady";
         host.innerHTML = `
-          <div class="chk-head" data-ready="${res.ready ? "1" : "0"}">${res.ready ? t("connectReady") : t("connectNotReady")}<span class="hint">${esc(when)}</span></div>
+          <div class="chk-head" data-ready="${!res.ready ? "0" : warning ? "warn" : "1"}">${t(heading)}<span class="hint">${esc(when)}</span></div>
           ${rows}
           ${extra.map((e) => `<p class="hint warn">${e}</p>`).join("")}
           ${fund}`;
@@ -4240,11 +4248,12 @@
       // Start can wait on candle history; show that the click landed.
       btn.disabled = true;
       try {
-        if (state.running) {
+        if (state.running || state.snapshot?.autoResumePending) {
           await window.vespera.stop();
         } else {
           const res = await window.vespera.start();
-          if (res && res.reason === "live_confirm_required") {
+          if (res && (res.reason === "live_confirm_required" ||
+            (res.reason === "final_settlement_pending" && res.autoResumePending === false && state.snapshot?.book === "live"))) {
             renderSnap(await window.vespera.snapshot());
             openPanel("liveConfirm");
             return;

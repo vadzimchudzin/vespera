@@ -47,7 +47,13 @@ const QUOTE_ATTEMPTS = 3;
 const QUOTE_RETRY_MS = 700;
 // A resting limit entry is polled this often and never held past the round's close.
 const HOLD_POLL_MS = 2000;
+const FILL_CHECK_ATTEMPTS = 5;
+const RESTING_CANCELED = /^(?:CANCELED|CANCELLED|CANCELED_MARKET_RESOLVED|EXPIRED)$/;
 const ROUND_CLOSE_MARGIN_MS = 10000;
+// A matched resting order is proven from the round's trade history once the round has closed.
+const RESTING_PROOF_GRACE_MS = 120000;
+const RESTING_PROOF_RETRY = ["trade_not_final", "order_fill_unproven", "order_not_terminal", "trade_lookup_unavailable",
+  "order_lookup_unavailable", "trade_evidence_incomplete"];
 const FINAL_RECONCILE_ATTEMPTS = 120;
 const FINAL_RECONCILE_DELAY_MS = 30_000;
 // The wallet balance shown to a person who is looking at the state: how long a reading counts as current, and how long
@@ -65,7 +71,7 @@ function maxEntryPriceOf(value) {
 }
 
 class Engine {
-  constructor({ userDataDir, settings, market, live, holdPollMs } = {}) {
+  constructor({ userDataDir, settings, market, live, holdPollMs, restingProofGraceMs } = {}) {
     this.userDataDir = userDataDir;
     this.settings = normalizeSettings({ ...DEFAULTS, ...(settings || {}) }, {}, { strict: false });
     this.running = false;
@@ -96,6 +102,7 @@ class Engine {
     // The session was trading when it stopped to wait for the final Polymarket result: it goes on by itself once
     // the result is in. An explicit Stop, a halt or a failed settlement drops it.
     this._resumeAfterFinal = false;
+    this._venuePauseBeforeFinal = null;
     this._settlementContinuation = null;
     this._restorePaper();
     this._appliedSettlementIds = new Set(this.journal.restoreEntries
@@ -143,6 +150,7 @@ class Engine {
     this.fundingSkips = 0;
     // Poll cadence for a resting entry; tests shrink it, the app uses HOLD_POLL_MS.
     this.holdPollMs = Number(holdPollMs) > 0 ? Number(holdPollMs) : HOLD_POLL_MS;
+    this.restingProofGraceMs = Number(restingProofGraceMs) >= 0 && restingProofGraceMs != null ? Number(restingProofGraceMs) : RESTING_PROOF_GRACE_MS;
     this._healthTimer = null;
     this._healthBusy = false;
     this._opening = false;
@@ -671,11 +679,9 @@ class Engine {
           next.dryRun = this.isDryRun();
         } else {
           next.dryRun = on;
-          if (this.running && this.mode === "auto") {
+          if ((this.running || this._waitingForVenue()) && this.mode === "auto") {
             // going live needs the start confirmation
-            this.running = false;
-            this._stopHealth();
-            this.status = "stopped";
+            this.stop();
           }
           // dry and live keep separate series
           this.risk.reset();
@@ -809,20 +815,26 @@ class Engine {
       this.status = "paused";
       return { ok: false, reason: "resting_order_recovered" };
     }
+    if (generation !== this._executionGeneration) return { ok: false, reason: "execution_changed" };
     if (this.finalPending) {
       this.running = false;
       this.status = "paused";
+      if (this.finalPending.failed) {
+        this.pauseReason = `final_settlement_failed: ${this.finalPending.failureReason}`;
+        this.emit("status", this.status);
+        return { ok: false, reason: "final_settlement_failed" };
+      }
       this.pauseReason = "final_settlement_pending: waiting for Polymarket resolution";
       // Start asked while the result is awaited (a restart of the server, the operator): trading goes on after it.
       // Real money still needs the explicit confirmation of this Start.
-      if (!this.finalPending.failed && (opts.confirmLive || !this.isLiveMoney())) {
+      if (opts.confirmLive || !this.isLiveMoney()) {
         this._resumeAfterFinal = true;
         if (!this._settlementContinuation || this._settlementContinuation.generation !== generation) {
           this._settlementContinuation = { generation, openTs: null };
         }
       }
       this.emit("status", this.status);
-      return { ok: false, reason: "final_settlement_pending" };
+      return { ok: false, reason: "final_settlement_pending", autoResumePending: this._resumeAfterFinal };
     }
     if (this.risk.halted || !this.risk.lotConfirmed) {
       this.running = false;
@@ -882,7 +894,7 @@ class Engine {
     const last = this.market.bars[this.market.bars.length - 1];
     if (last && this.openBet()) {
       this._settleIfOpen(last);
-      if (!this.running) return { ok: false, reason: this.pauseReason || "halted" };
+      if (!this.running) return { ok: false, reason: this.pauseReason || "halted", autoResumePending: this._resumeAfterFinal };
     }
     // An automatic continuation already has a bar watermark. A close that
     // arrived during Start's venue checks may still be waiting in the bar queue.
@@ -914,8 +926,12 @@ class Engine {
     this._healthTimer = null;
   }
 
+  _waitingForVenue() {
+    return !this.running && !this.finalPending && this.mode === "auto" && this.pauseReason?.startsWith("venue_down:");
+  }
+
   async _healthTick() {
-    const recovering = !this.running && this.pauseReason && this.pauseReason.startsWith("venue_down:");
+    const recovering = this._waitingForVenue();
     if ((!this.running && !recovering) || this._healthBusy || this.mode !== "auto" || typeof this.live.health !== "function") return;
     this._healthBusy = true;
     const generation = this._executionGeneration;
@@ -930,6 +946,7 @@ class Engine {
             if (!region || !region.ok || region.blocked || generation !== this._executionGeneration) return;
           }
           if (this._opening || this._testPositionActive() || this.journal.pendingOrder() || this.risk.halted || this._dailyLimitHit()) return;
+          if (!this._waitingForVenue() || !this.risk.lotConfirmed) return;
           this.running = true;
           this.pauseReason = null;
           this.status = this.openBet() ? "waiting_settlement" : "watching";
@@ -1008,6 +1025,7 @@ class Engine {
   stop() {
     this._executionGeneration += 1;
     this._resumeAfterFinal = false;
+    this._venuePauseBeforeFinal = null;
     this._settlementContinuation = null;
     this._stopHealth();
     if (!this.journal.pendingOrder() && !this.finalPending) this.pauseReason = null;
@@ -1034,6 +1052,8 @@ class Engine {
       this.emit("log", { level: "warn", message: "mode_blocked_open_bet" });
       return this.snapshot();
     }
+    // A paused watchdog must not start another book on a later recovery.
+    if (this._waitingForVenue()) this.stop();
     this._endPaperChartRun();
     this.mode = mode;
     // Auto never shows the figure of the book it came from: from here on the wallet is "checking" until it has been read.
@@ -1529,8 +1549,12 @@ class Engine {
         this.emit("status", this.status);
         return null;
       }
+      // An outage and a settlement are independent gates. Invalidate in-flight
+      // watchdog responses and restore the outage checks only after finality.
+      this._executionGeneration += 1;
+      this._venuePauseBeforeFinal = this._waitingForVenue() ? this.pauseReason : null;
+      this._resumeAfterFinal = this.running || Boolean(this._venuePauseBeforeFinal);
       this.finalPending = pending;
-      this._resumeAfterFinal = this.running;
       this._settlementContinuation = this.running ? { generation: this._executionGeneration, openTs: null } : null;
       this.running = false;
       this._stopHealth();
@@ -1611,9 +1635,10 @@ class Engine {
     if (this._finalReconcileTimer && typeof this._finalReconcileTimer.unref === "function") this._finalReconcileTimer.unref();
   }
 
-  async reconcileFinalSettlement({ attempts = FINAL_RECONCILE_ATTEMPTS, delayMs = FINAL_RECONCILE_DELAY_MS } = {}) {
+  async reconcileFinalSettlement({ attempts = FINAL_RECONCILE_ATTEMPTS, delayMs = FINAL_RECONCILE_DELAY_MS, manual = false } = {}) {
     if (this._disposed) return { ok: false, reason: "disposed" };
-    if (!this.finalPending || this._finalReconcileBusy) return { ok: false, reason: "no_final_settlement_pending" };
+    if (!this.finalPending) return { ok: false, reason: "no_final_settlement_pending" };
+    if (this._finalReconcileBusy) return { ok: false, reason: "final_settlement_pending" };
     this._finalReconcileBusy = true;
     try {
       let left = Math.max(1, Number(attempts) || 1);
@@ -1636,30 +1661,39 @@ class Engine {
         if (left > 0 && !(await this._waitFinalReconciliation(delayMs))) return { ok: false, reason: "disposed" };
       }
       if (this.finalPending) {
-        this.finalPending.failed = true;
-        this.finalPending.failureReason = this.finalPending.lastReason || "polymarket_outcome_unavailable";
-        try {
-          this.journal.write({
-            type: "settlement_failed",
-            mode: "auto",
-            clientOrderId: this.finalPending.clientOrderId,
-            slug: this.finalPending.slug,
-            reason: this.finalPending.failureReason,
-          });
-        } catch { /* retain the in-memory lock if persistence is unavailable */ }
-        this._resumeAfterFinal = false;
-        this._settlementContinuation = null;
-        this.running = false;
-        this.status = "paused";
-        this.pauseReason = `final_settlement_failed: ${this.finalPending.failureReason}`;
-        this.emit("log", { level: "error", message: this.pauseReason });
-        this.emit("status", this.status);
-        return { ok: false, reason: this.finalPending.failureReason };
+        // A one-shot UI probe is not the last attempt of the background resolver.
+        if (manual) {
+          if (this.finalPending.failed) return { ok: false, reason: "final_settlement_failed" };
+          // The scheduled poll may have fired while this request was in flight.
+          this._scheduleFinalReconciliation();
+          return { ok: false, reason: "final_settlement_pending" };
+        }
+        return this._failFinalSettlement(this.finalPending.lastReason || "polymarket_outcome_unavailable");
       }
       return { ok: true };
     } finally {
       this._finalReconcileBusy = false;
     }
+  }
+
+  _failFinalSettlement(reason) {
+    const pending = this.finalPending;
+    pending.failed = true;
+    pending.failureReason = reason;
+    this._resumeAfterFinal = false;
+    this._venuePauseBeforeFinal = null;
+    this._settlementContinuation = null;
+    this.running = false;
+    this.status = "paused";
+    this.pauseReason = `final_settlement_failed: ${reason}`;
+    try {
+      this.journal.write({
+        type: "settlement_failed", mode: "auto", clientOrderId: pending.clientOrderId, slug: pending.slug, reason,
+      });
+    } catch { /* retain the in-memory lock if persistence is unavailable */ }
+    this.emit("log", { level: "error", message: this.pauseReason });
+    this.emit("status", this.status);
+    return { ok: false, reason };
   }
 
   _waitFinalReconciliation(delayMs) {
@@ -1735,7 +1769,7 @@ class Engine {
         settled = this.journal.write({ type: "settled", ...row });
       } catch {
         settled = found();
-        if (!settled) return { ok: false, reason: "persistence_failed" };
+        if (!settled) return this._failFinalSettlement("persistence_failed");
       }
     }
     if (!this._appliedSettlementIds.has(pending.clientOrderId)) {
@@ -1749,14 +1783,18 @@ class Engine {
     this._finalReconcileTimer = null;
     // Go on only if nothing but the wait for this result stopped the session.
     const continuation = this._settlementContinuation;
-    const resume = this._resumeAfterFinal && continuation?.generation === this._executionGeneration &&
-      !this.running && !this.risk.halted && String(this.pauseReason || "").startsWith("final_settlement_pending");
+    const resume = this._resumeAfterFinal && !this.running && !this.risk.halted && this.risk.lotConfirmed &&
+      String(this.pauseReason || "").startsWith("final_settlement_pending") &&
+      (continuation?.generation === this._executionGeneration || Boolean(this._venuePauseBeforeFinal));
+    const venuePause = resume && this._venuePauseBeforeFinal;
+    this._venuePauseBeforeFinal = null;
     this._resumeAfterFinal = false;
-    if (!resume) this._settlementContinuation = null;
-    this.pauseReason = null;
+    if (!resume || venuePause) this._settlementContinuation = null;
+    this.pauseReason = venuePause || null;
     this._markResult(settled);
     // about to start again: «stopped» is not announced in between (the server would take it for a wish to stop)
-    this.status = this.risk.halted ? "halt" : this.running ? "watching" : resume ? "warming_up" : "stopped";
+    this.status = this.risk.halted ? "halt" : this.running ? "watching" : venuePause ? "paused" : resume ? "warming_up" : "stopped";
+    const generation = this._executionGeneration;
     if (!this._emittedSettlementIds.has(settled.clientOrderId)) {
       this._emittedSettlementIds.add(settled.clientOrderId);
       this.emit("settled", settled);
@@ -1769,15 +1807,24 @@ class Engine {
     }
     this.refreshLiveBalance().catch(() => {});
     this.emit("status", this.status);
-    if (resume) this._resumeAfterSettlement(continuation);
+    if (resume && generation === this._executionGeneration) {
+      if (venuePause && this._dailyLimitHit()) {
+        this.pauseReason = null;
+        this._hitDailyLimit();
+      } else if (venuePause) {
+        this._startHealth();
+        this._healthTick().catch(() => {});
+      } else this._resumeAfterSettlement(continuation, generation);
+    }
     return { ok: true, settled };
   }
 
   /** The final result is in and the session was trading before the wait: start again, with every check of Start. */
-  _resumeAfterSettlement(continuation) {
+  _resumeAfterSettlement(continuation, generation = this._executionGeneration) {
     Promise.resolve()
-      .then(() => this.start({ confirmLive: true }, continuation))
+      .then(() => generation === this._executionGeneration && this.start({ confirmLive: true }, continuation))
       .then((result) => {
+        if (generation !== this._executionGeneration) return;
         if (result && result.ok) {
           this.emit("log", { level: "info", message: "auto_resumed: trading goes on after the final settlement" });
           // Serialize with incoming closes. A newer bar handled by the resumed
@@ -2049,7 +2096,7 @@ class Engine {
     const prepared = pending.prepared || pending.evidence;
     if (!prepared || !/^0x[a-f0-9]{64}$/i.test(orderId) || prepared.orderId !== orderId || e?.orderId !== orderId ||
         !e.maker || e.maker !== prepared.maker || !e.tokenId || e.tokenId !== prepared.tokenId ||
-        !["CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED"].includes(e.status) || e.matched !== 0 ||
+        !["CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "CLOSED_ROUND_NO_TRADES"].includes(e.status) || e.matched !== 0 ||
         !Array.isArray(e.tradeIds) || e.tradeIds.length || Number(pending.observedMatched || 0) > 0 || this.openBet()) {
       return { ok: false, reason: "invalid_zero_fill_evidence" };
     }
@@ -2417,7 +2464,7 @@ class Engine {
         };
         // A resting entry is the same order, held on the book instead of killed at submit.
         const order = this.settings.entryStyle === "limit"
-          ? await this._restingEntry({ params: liveParams, side: ev.signal, round, quote, size, clientOrderId })
+          ? await this._restingEntry({ params: liveParams, side: ev.signal, round, clientOrderId })
           : await this.live.marketBuy(liveParams);
         accepted = true;
         this.orderRejects = 0;
@@ -2593,13 +2640,27 @@ class Engine {
     if (!opened.length) return null;
     const last = opened[opened.length - 1];
     if (this._restingSettled(last)) return null;
-    const probe = await this._probeResting(last.orderId);
-    if (probe.ok && probe.matched > 0) {
-      this.journal.write({ type: "order_recovered_fill", orderId: last.orderId, matched: probe.matched });
+    // Older builds logged matches without a pending intent. A stale zero must
+    // not erase that evidence, even after another restart.
+    let observedMatched = 0;
+    for (const row of entries) {
+      if (row?.type === "order_recovered_fill" && row.orderId === last.orderId && row.matched > observedMatched) {
+        observedMatched = Number(row.matched);
+      }
+    }
+    const remember = (probe) => {
+      if (probe?.ok && probe.matched > observedMatched) {
+        observedMatched = probe.matched;
+        this.journal.write({ type: "order_recovered_fill", orderId: last.orderId, matched: observedMatched });
+      }
+    };
+    const probe = await this._probeResting(last.orderId, last.tokenId);
+    remember(probe);
+    if (observedMatched > 0) {
       // Leave the order findable: without a pending intent no reconciliation could
       // ever book it, and every later Start would stop on the same order again.
-      this._adoptRestingAsPending(last);
-      this._haltResting(`resting_order_recovered: ${last.orderId} matched ${probe.matched} shares while Vespera was not running; check the order before trading`);
+      this._adoptRestingAsPending(last, observedMatched);
+      this._haltResting(`resting_order_recovered: ${last.orderId} matched ${observedMatched} shares while Vespera was not running; check the order before trading`);
       return last.orderId;
     }
     if (this._restingClosedUnfilled(probe)) {
@@ -2612,13 +2673,14 @@ class Engine {
       type: "order_cancel", orderId: last.orderId, ok: Boolean(cancelled.ok),
       reason: cancelled.ok ? "recovered_on_start" : cancelled.reason,
     });
-    const final = cancelled.ok ? await this._probeResting(last.orderId) : null;
+    const final = cancelled.ok ? await this._probeResting(last.orderId, last.tokenId) : null;
     if (this._restingClosedUnfilled(final)) {
       this.journal.write({ type: "order_closed", orderId: last.orderId, filled: false });
       this.emit("log", { level: "warn", message: `resting_recovered: withdrew ${last.orderId} left over from the previous run` });
     } else {
       const reason = final?.reason || cancelled.reason || final?.status || "unknown";
-      this._adoptRestingAsPending(last);
+      remember(final);
+      this._adoptRestingAsPending(last, observedMatched);
       this._haltResting(`resting_order_recovered: ${last.orderId} has an unverified final fill (${reason}); check the order before trading`);
     }
     return last.orderId;
@@ -2644,7 +2706,7 @@ class Engine {
   }
 
   /** Give a recovered resting order the durable intent reconciliation needs. */
-  _adoptRestingAsPending(row) {
+  _adoptRestingAsPending(row, observedMatched) {
     if (this.journal.pendingOrder() || !row?.clientOrderId) return null;
     if (!/^0x[a-f0-9]{64}$/i.test(row.orderId || "")) return null;
     // Orders journaled before the fee schedule travelled with the order carry none.
@@ -2661,7 +2723,7 @@ class Engine {
     if (!maker) return null;
     try {
       this.journal.beginOrder({
-        mode: "auto", dryRun: false, clientOrderId: row.clientOrderId, side: row.side,
+        mode: "auto", dryRun: false, clientOrderId: row.clientOrderId, side: row.side, observedMatched,
         sizeUsd: row.sizeUsd, round: row.roundOpenTs ? { openTs: row.roundOpenTs, closeTs: row.roundCloseTs } : undefined,
         roundOpenTs: row.roundOpenTs ?? null, roundCloseTs: row.roundCloseTs ?? null,
         feeRate, feeExponent,
@@ -2684,13 +2746,13 @@ class Engine {
     }
   }
 
-  _probeResting(orderId) {
-    return Promise.resolve().then(() => this.live.probeOrder(orderId))
+  _probeResting(orderId, tokenId) {
+    return Promise.resolve().then(() => this.live.probeOrder(orderId, tokenId))
       .catch(() => ({ ok: false, reason: "order_lookup_unavailable" }));
   }
 
   _restingClosedUnfilled(probe) {
-    return Boolean(probe?.ok && probe.matched === 0 && /^(?:CANCEL(?:L)?ED|EXPIRED)$/.test(probe.status));
+    return Boolean(probe?.ok && probe.verifiedZero && probe.matched === 0 && RESTING_CANCELED.test(probe.status));
   }
 
   /**
@@ -2700,14 +2762,14 @@ class Engine {
    * cancel that fails keeps the order id in the journal and pauses rather than
    * pretending the round is over.
    */
-  async _restingEntry({ params, side, round, quote, size, clientOrderId }) {
+  async _restingEntry({ params, side, round, clientOrderId }) {
     const placed = await this.live.marketBuy({ ...params, orderType: "GTC" });
     if (!placed.live) return placed; // dry run books the simulated fill straight away
     const orderId = placed.orderId;
     const closeTs = Number(round && round.closeTs) || 0;
     const holdMs = Math.max(5, Number(this.settings.holdSeconds) || 45) * 1000;
     const deadline = Math.min(Date.now() + holdMs, closeTs ? closeTs - ROUND_CLOSE_MARGIN_MS : Infinity);
-    let filled = false;
+    let terminal = false;
     let observedMatched = 0;
     const remember = (probe) => {
       if (probe?.ok && probe.matched > observedMatched) {
@@ -2716,13 +2778,14 @@ class Engine {
       }
     };
     try {
+      const evidence = this.journal.pendingOrder()?.evidence;
       this.journal.write({
         type: "order_live", mode: "auto", orderId, clientOrderId, side,
-        sizeUsd: placed.sizeUsd, limitPrice: placed.limitPrice, shares: placed.shares,
+        sizeUsd: evidence?.sizeUsd ?? placed.sizeUsd, limitPrice: placed.limitPrice, shares: placed.shares,
         tokenId: placed.tokenId, slug: placed.slug,
         // Kept with the order so a restart can rebuild the intent that proves the fill:
         // reconciliation refuses an order whose fee schedule it cannot check.
-        feeRate: quote && quote.feeRate, feeExponent: quote && quote.feeExponent,
+        feeRate: evidence?.feeRate, feeExponent: evidence?.feeExponent,
         roundOpenTs: round && round.openTs, roundCloseTs: closeTs || null, holdMs,
       });
       this.emit("log", {
@@ -2733,33 +2796,76 @@ class Engine {
       this.emit("status", this.status);
       for (;;) {
         await new Promise((resolve) => setTimeout(resolve, this.holdPollMs));
-        const probe = await this._probeResting(orderId);
+        const probe = await this._probeResting(orderId, placed.tokenId);
         if (probe?.ok) {
           remember(probe);
-          if (probe.size && probe.matched >= probe.size - 1e-6) { filled = true; break; }
-          if (/CANCEL|EXPIRED/.test(probe.status)) break;
+          if (RESTING_CANCELED.test(probe.status) || (probe.size && probe.matched >= probe.size - 1e-6)) {
+            terminal = true;
+            break;
+          }
         }
         if (typeof params.isActive === "function" && !params.isActive()) break;
         if (Date.now() >= deadline) break;
       }
-      if (!filled) {
-        const cancelled = await this.live.cancelOrder(orderId);
-        this.journal.write({
-          type: "order_cancel", orderId, ok: Boolean(cancelled.ok),
-          reason: cancelled.ok ? "hold_window_closed" : cancelled.reason,
-        });
-        if (!cancelled.ok) {
-          // The order may still be on the book: say so and stop, rather than trade on
-          // with a position the journal does not know about.
-          this.emit("log", { level: "error", message: `resting_cancel_failed: ${cancelled.reason}` });
-          const err = new Error(`order_outcome_unknown: resting order ${orderId} may still be live`);
-          err.code = "order_outcome_unknown";
-          err.ambiguous = true;
-          throw err;
+      let heldOpen = false;
+      if (!terminal) {
+        const stopped = () => typeof params.isActive === "function" && !params.isActive();
+        const holdable = observedMatched === 0 && closeTs && Date.now() < closeTs;
+        if (holdable && !stopped()) {
+          // An unfilled resting limit is still the price we chose. Keep it on the
+          // book until the round closes instead of withdrawing it: the market may
+          // still fill it, and at the close the venue cancels the order itself.
+          // A late fill is booked from the round's trade history at the close; a
+          // zero is proven from the venue's terminal view or the closed round's
+          // trade history.
+          this.journal.write({ type: "order_hold", orderId, clientOrderId, reason: "unfilled_kept_until_round_close" });
+          this.emit("log", { level: "info", message: "resting_hold: no fill yet — keeping the order until the round closes" });
+          heldOpen = true;
+          for (;;) {
+            await new Promise(resolve => setTimeout(resolve, this.holdPollMs));
+            const probe = await this._probeResting(orderId, placed.tokenId);
+            if (probe?.ok) {
+              remember(probe);
+              if (RESTING_CANCELED.test(probe.status) || (probe.size && probe.matched >= probe.size - 1e-6)) {
+                terminal = true;
+                break;
+              }
+            }
+            if (stopped()) break;
+            if (closeTs && Date.now() >= closeTs) break;
+          }
+        }
+        if (!terminal && (stopped() || observedMatched > 0 || !holdable)) {
+          // The session was stopped, a partial match leaves a remainder to withdraw,
+          // or there is no round close to wait for: cancel and read back.
+          const cancelled = await this.live.cancelOrder(orderId);
+          this.journal.write({
+            type: "order_cancel", orderId, ok: Boolean(cancelled.ok),
+            reason: cancelled.ok ? "hold_window_closed" : cancelled.reason,
+          });
+          // A fill can beat the cancellation. The receipt alone proves neither
+          // outcome: always read back the order and require terminal evidence.
+          if (!cancelled.ok) this.emit("log", { level: "warn", message: `resting_cancel_failed: ${cancelled.reason}` });
         }
       }
-      const probe = await this._probeResting(orderId);
-      remember(probe);
+      // A successful cancel can precede the final order view. Read again
+      // without another cancel or POST; a late match wins over a stale zero.
+      // An order held to the round's close gets its zero proven after the close
+      // (the venue marks the order canceled when the market resolves) — within
+      // the same grace the fill path uses.
+      let probe;
+      for (let attempt = 1; ; attempt++) {
+        probe = await this._probeResting(orderId, placed.tokenId);
+        remember(probe);
+        if (observedMatched > 0 || this._restingClosedUnfilled(probe) ||
+            probe?.reason === "order_identity_mismatch" || !params.isActive()) break;
+        if (heldOpen && observedMatched === 0 && closeTs) {
+          if (Date.now() >= closeTs + this.restingProofGraceMs) break;
+        } else if (attempt >= FILL_CHECK_ATTEMPTS ||
+            (closeTs && Date.now() + this.holdPollMs >= closeTs)) break;
+        await new Promise(resolve => setTimeout(resolve, this.holdPollMs));
+        if (!params.isActive()) break;
+      }
       if (observedMatched === 0 && this._restingClosedUnfilled(probe)) {
         this.journal.write({ type: "order_closed", orderId, filled: false });
         this.emit("log", { level: "info", message: "resting_unfilled: nothing matched inside the hold window" });
@@ -2767,12 +2873,51 @@ class Engine {
         err.code = "resting_unfilled";
         throw err;
       }
-      if (!(observedMatched > 0 || (probe?.ok && probe.matched > 0))) {
+      if (observedMatched === 0) {
+        if (heldOpen) {
+          // The round has closed with the order still unproven: the venue purges it
+          // from GET /data/order. Prove the zero from the closed round's trade
+          // history instead of pausing for a manual Check order.
+          const proof = await this.inspectPendingOrder().catch(() => null);
+          if (proof?.ok && proof.kind === "canceled_unfilled") {
+            this.journal.write({ type: "order_closed", orderId, filled: false });
+            this.emit("log", { level: "info", message: "resting_unfilled: no fill through the whole round — proven from the trade history after the close" });
+            const err = new Error("resting_unfilled");
+            err.code = "resting_unfilled";
+            throw err;
+          }
+        }
+        this.journal.write({ type: "resting_unverified", clientOrderId,
+          status: probe?.status || null, reason: probe?.reason || "missing_terminal_zero",
+          matched: probe?.matched ?? null, verifiedZero: Boolean(probe?.verifiedZero) });
         throw new Error(probe?.reason || "resting_final_fill_unverified");
       }
-      const settled = await this.live.settleResting({
-        orderId, side, quote, sizeUsd: size, tokenId: placed.tokenId, slug: placed.slug,
-      });
+      // A match can precede its confirmed trades. Retry reads only, under the
+      // original pending lock; never submit again or extend the hold window.
+      // The venue often shows no trades on a matched order until its round has
+      // closed, so an unproven fill waits for the close and is then proven from
+      // the round's trade history instead of pausing for a manual Check order.
+      let awaitClose = false;
+      let settled;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          settled = await this.live.settleResting({ orderId, pending: this.journal.pendingOrder() });
+          break;
+        } catch (err) {
+          if (!RESTING_PROOF_RETRY.includes(err.reason) || !params.isActive()) throw err;
+          if (!awaitClose && (attempt >= FILL_CHECK_ATTEMPTS || (closeTs && Date.now() + this.holdPollMs >= closeTs))) {
+            if (!closeTs || err.reason !== "order_fill_unproven") throw err;
+            awaitClose = true;
+            this.journal.write({ type: "resting_fill_awaiting_close", clientOrderId, orderId, matched: observedMatched });
+            this.emit("log", { level: "warn", message: `resting_fill_awaiting_close: ${observedMatched} shares matched, the fill is proven from trade history when the round closes` });
+          }
+          if (awaitClose && Date.now() + this.holdPollMs >= closeTs + this.restingProofGraceMs) throw err;
+          do {
+            await new Promise((resolve) => setTimeout(resolve, this.holdPollMs));
+            if (!params.isActive()) throw err;
+          } while (awaitClose && Date.now() < closeTs);
+        }
+      }
       if (!settled?.filled) throw new Error("resting_trade_evidence_missing");
       this.journal.write({ type: "order_closed", orderId, filled: true, shares: settled.shares });
       return settled;
@@ -2898,6 +3043,7 @@ class Engine {
     return {
       version: require("../../package.json").version,
       running: this.running,
+      autoResumePending: Boolean(this._resumeAfterFinal || this._waitingForVenue()),
       status: this.status,
       mode: this.mode,
       strategyId: this.strategyId,
@@ -2961,6 +3107,7 @@ class Engine {
       pauseReason: this.pauseReason,
       settingsLocked: Boolean(this._opening || this.openBet() || this._testPositionActive() || this.journal.pendingOrder() || this.risk.consecutiveLosses > 0),
       orderPending: Boolean(this._opening || this.journal.pendingOrder()),
+      pendingClientOrderId: this.journal.pendingOrder()?.clientOrderId || null,
       finalPending: this.finalPending ? { ...this.finalPending, bet: this.finalPending.bet ? { ...this.finalPending.bet } : null } : null,
       testPositionActive: Boolean(this._testPositionActive()),
       lastConnect: this.lastConnect || null,

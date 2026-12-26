@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vespera 0.31.13 — update a running server to the checkout's source.
+# Vespera — update a running server to the checkout's source.
 #
 # GitHub Actions on this account refuses to start jobs ("recent account payments
 # have failed"), so the desktop installers cannot be built there. The server does
@@ -34,6 +34,8 @@ fail() { printf 'upgrade refused: %s\n' "$*" >&2; exit 1; }
 command -v node >/dev/null || fail "node is not installed"
 command -v npm >/dev/null || fail "npm is not installed"
 command -v rsync >/dev/null || fail "rsync is not installed"
+command -v sudo >/dev/null || fail "sudo is not installed"
+node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' || fail "Node.js 22 or newer is required"
 id vespera >/dev/null 2>&1 || fail "the vespera service account does not exist, so the service cannot run"
 
 VERSION="$(node -p "require('$SOURCE_DIR/package.json').version")"
@@ -72,23 +74,21 @@ systemctl start "$SERVICE"
 
 probe() {
   node -e '
-    const url = process.argv[1];
-    const mod = url.startsWith("https:") ? require("https") : require("http");
-    mod.get(url, (res) => { res.resume(); process.exit(res.statusCode === 200 ? 0 : 1); })
-      .on("error", () => process.exit(1));
-  ' "$HEALTH_URL"
+    require(process.argv[1]).readHealth(process.argv[2], 1000).catch(() => process.exit(1));
+  ' "$SOURCE_DIR/scripts/operations.js" "$HEALTH_URL"
 }
 
 HEALTHY=0
-for _ in $(seq 1 30); do
+DEADLINE=$((SECONDS + 30))
+while (( SECONDS < DEADLINE )); do
   if probe; then HEALTHY=1; break; fi
   sleep 1
 done
-[[ "$HEALTHY" -eq 1 ]] || fail "$SERVICE did not answer $HEALTH_URL within 30s; its journal and data are intact and it is running"
+[[ "$HEALTHY" -eq 1 ]] || fail "$SERVICE failed its health check; inspect the service. Backup: $BACKUP_DIR"
 
 node "$SOURCE_DIR/scripts/operations-preflight.js" \
   --data-dir "$DATA_DIR" --token-file "$TOKEN_FILE" --health-url "$HEALTH_URL" \
-  || say "preflight reported a problem above; the service is running"
+  || fail "post-upgrade preflight failed; inspect the service. Backup: $BACKUP_DIR"
 
 say ""
 say "Vespera $VERSION is installed. Backup: $BACKUP_DIR"
