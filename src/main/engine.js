@@ -96,6 +96,7 @@ class Engine {
     // The session was trading when it stopped to wait for the final Polymarket result: it goes on by itself once
     // the result is in. An explicit Stop, a halt or a failed settlement drops it.
     this._resumeAfterFinal = false;
+    this._settlementContinuation = null;
     this._restorePaper();
     this._appliedSettlementIds = new Set(this.journal.restoreEntries
       .filter((entry) => entry.type === "settled" && entry.clientOrderId)
@@ -783,18 +784,19 @@ class Engine {
    * @param {{ confirmLive?: boolean }} opts real-money Auto must be confirmed
    *   explicitly on every start; the UI shows what is at stake first.
    */
-  async start(opts = {}) {
+  async start(opts = {}, continuation = null) {
     if (this._starting) return { ok: false, reason: "start_pending" };
     this._starting = true;
     try {
-      return await this._start(opts);
+      return await this._start(opts, continuation);
     } finally {
       this._starting = false;
     }
   }
 
-  async _start(opts = {}) {
+  async _start(opts, continuation) {
     const generation = this._executionGeneration;
+    if (this._disposed || (continuation && continuation.generation !== generation)) return { ok: false, reason: "execution_changed" };
     if (this.mode === "auto" && this._testPositionActive()) return { ok: false, reason: "test_open_bet" };
     if (this.journal.pendingOrder()) {
       this._pauseUnknownOrder();
@@ -813,7 +815,12 @@ class Engine {
       this.pauseReason = "final_settlement_pending: waiting for Polymarket resolution";
       // Start asked while the result is awaited (a restart of the server, the operator): trading goes on after it.
       // Real money still needs the explicit confirmation of this Start.
-      if (!this.finalPending.failed && (opts.confirmLive || !this.isLiveMoney())) this._resumeAfterFinal = true;
+      if (!this.finalPending.failed && (opts.confirmLive || !this.isLiveMoney())) {
+        this._resumeAfterFinal = true;
+        if (!this._settlementContinuation || this._settlementContinuation.generation !== generation) {
+          this._settlementContinuation = { generation, openTs: null };
+        }
+      }
       this.emit("status", this.status);
       return { ok: false, reason: "final_settlement_pending" };
     }
@@ -877,7 +884,9 @@ class Engine {
       this._settleIfOpen(last);
       if (!this.running) return { ok: false, reason: this.pauseReason || "halted" };
     }
-    if (last) this.lastHandledOpenTs = last.openTs;
+    // An automatic continuation already has a bar watermark. A close that
+    // arrived during Start's venue checks may still be waiting in the bar queue.
+    if (last && !continuation) this.lastHandledOpenTs = last.openTs;
     this._ensureMarket();
     if (this.market.bars.length < this._slowPeriod()) {
       this.status = "warming_up";
@@ -999,6 +1008,7 @@ class Engine {
   stop() {
     this._executionGeneration += 1;
     this._resumeAfterFinal = false;
+    this._settlementContinuation = null;
     this._stopHealth();
     if (!this.journal.pendingOrder() && !this.finalPending) this.pauseReason = null;
     this._endPaperChartRun();
@@ -1521,6 +1531,7 @@ class Engine {
       }
       this.finalPending = pending;
       this._resumeAfterFinal = this.running;
+      this._settlementContinuation = this.running ? { generation: this._executionGeneration, openTs: null } : null;
       this.running = false;
       this._stopHealth();
       this.status = "paused";
@@ -1637,6 +1648,7 @@ class Engine {
           });
         } catch { /* retain the in-memory lock if persistence is unavailable */ }
         this._resumeAfterFinal = false;
+        this._settlementContinuation = null;
         this.running = false;
         this.status = "paused";
         this.pauseReason = `final_settlement_failed: ${this.finalPending.failureReason}`;
@@ -1735,10 +1747,12 @@ class Engine {
     this.finalPending = null;
     if (this._finalReconcileTimer) clearTimeout(this._finalReconcileTimer);
     this._finalReconcileTimer = null;
-    // go on only if nothing but the wait for this result stopped the session
-    const resume = this._resumeAfterFinal && !this.running && !this.risk.halted &&
-      String(this.pauseReason || "").startsWith("final_settlement_pending");
+    // Go on only if nothing but the wait for this result stopped the session.
+    const continuation = this._settlementContinuation;
+    const resume = this._resumeAfterFinal && continuation?.generation === this._executionGeneration &&
+      !this.running && !this.risk.halted && String(this.pauseReason || "").startsWith("final_settlement_pending");
     this._resumeAfterFinal = false;
+    if (!resume) this._settlementContinuation = null;
     this.pauseReason = null;
     this._markResult(settled);
     // about to start again: «stopped» is not announced in between (the server would take it for a wish to stop)
@@ -1755,18 +1769,20 @@ class Engine {
     }
     this.refreshLiveBalance().catch(() => {});
     this.emit("status", this.status);
-    if (resume) this._resumeAfterSettlement();
+    if (resume) this._resumeAfterSettlement(continuation);
     return { ok: true, settled };
   }
 
   /** The final result is in and the session was trading before the wait: start again, with every check of Start. */
-  _resumeAfterSettlement() {
+  _resumeAfterSettlement(continuation) {
     Promise.resolve()
-      .then(() => this.start({ confirmLive: true }))
+      .then(() => this.start({ confirmLive: true }, continuation))
       .then((result) => {
         if (result && result.ok) {
           this.emit("log", { level: "info", message: "auto_resumed: trading goes on after the final settlement" });
-          return;
+          // Serialize with incoming closes. A newer bar handled by the resumed
+          // session wins over an older candidate captured while it was paused.
+          return this._queueBarWork(() => this._evaluateSettlementBar(continuation));
         }
         const reason = (result && result.reason) || "start_refused";
         this._resumeNotStarted();
@@ -1774,9 +1790,35 @@ class Engine {
         this.notify("halt", "Auto not resumed", String(reason));
       })
       .catch((err) => {
-        this._resumeNotStarted();
+        if (this._settlementContinuation === continuation && continuation.generation === this._executionGeneration) {
+          this.pause(`processing_error: ${String(err.message || err)}`);
+          this._resumeNotStarted();
+        }
         this.emit("log", { level: "error", message: `auto_resume_error: ${String(err.message || err)}` });
+      })
+      .finally(() => {
+        if (this._settlementContinuation === continuation) this._settlementContinuation = null;
       });
+  }
+
+  _evaluateSettlementBar(continuation) {
+    if (!this.running || this._settlementContinuation !== continuation ||
+        continuation.generation !== this._executionGeneration) return;
+    const bars = this.market.bars;
+    const index = bars.length - 1;
+    const bar = bars[index];
+    if (!bar || bar.closed === false) return;
+    if (continuation.openTs != null && bar.openTs < continuation.openTs) return;
+    if (this.lastHandledOpenTs == null || bar.openTs > this.lastHandledOpenTs) {
+      this.lastHandledOpenTs = bar.openTs;
+    }
+    return this._evaluateEntryBar(bar, bars, index, true);
+  }
+
+  _signalDeadline(bar, index, resumed) {
+    if (!resumed || index !== this.market.bars.length - 1) return Infinity;
+    const interval = INTERVAL_MS[this.settings.timeframe || "15m"] || 900_000;
+    return (bar.closeTs || bar.openTs + interval - 1) + interval + 1;
   }
 
   _resumeNotStarted() {
@@ -1860,7 +1902,11 @@ class Engine {
   }
 
   async onBarClose(bar) {
-    const next = this._barQueue.then(() => this._processBarClose(bar));
+    return this._queueBarWork(() => this._processBarClose(bar));
+  }
+
+  _queueBarWork(work) {
+    const next = this._barQueue.then(work);
     this._barQueue = next.catch(() => {});
     return next;
   }
@@ -1881,7 +1927,22 @@ class Engine {
     this.lastHandledOpenTs = bar.openTs;
     this._settleIfOpen(bar);
 
-    if (!this.running) return;
+    if (!this.running) {
+      const continuation = this._settlementContinuation;
+      // While the authoritative result is awaited, this close is the newest
+      // signal candidate. Nothing older is traded retrospectively.
+      if (continuation?.generation === this._executionGeneration && this.finalPending && bar.closed !== false) {
+        continuation.openTs = bar.openTs;
+      }
+      return;
+    }
+    // A fresh close handled by the resumed session supersedes the candidate
+    // captured while it was paused: it must not be evaluated twice.
+    if (this._settlementContinuation) this._settlementContinuation = null;
+    return this._evaluateEntryBar(bar, bars, index);
+  }
+
+  async _evaluateEntryBar(bar, bars, index, resumed = false) {
     const interval = INTERVAL_MS[this.settings.timeframe || "15m"] || 900_000;
     if (bar.recovered && Date.now() >= bar.openTs + 2 * interval) {
       this.journal.write({ type: "skip", reason: "expired_recovered_signal", openTs: bar.openTs });
@@ -1930,6 +1991,18 @@ class Engine {
         signal: ev.signal,
       });
       this.emit("skip", this.lastEval);
+      return;
+    }
+    // The result may resolve after more than one bar has closed. The pattern
+    // is still valid, but its round is over: do not chase it.
+    if (Date.now() >= this._signalDeadline(bar, index, resumed)) {
+      this.risk.onSkip();
+      this.status = "watching";
+      this.journal.write({
+        type: "skip", reason: "expired_settlement_signal", openTs: bar.openTs,
+        signal: ev.signal, ma20: ev.ma20, ma200: ev.ma200,
+      });
+      this.emit("skip", { ...ev, reason: "expired_settlement_signal", bar });
       return;
     }
     await this._openFromSignal(ev, bar);

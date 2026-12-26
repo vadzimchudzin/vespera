@@ -33,7 +33,10 @@ resets to step 1, a negative result advances the ladder or halts it at its
 loss limit. The winning side determines payout, not the ladder result.
 Live waits for the authoritative venue outcome; a provisional Binance result
 never moves the ladder. A skipped or confirmed zero-fill order does not
-change the ladder.
+change the ladder. Once the final result is applied, the next ladder step is
+evaluated once on the latest closed candle if its round is still open; a round
+that is already over is skipped (`expired_settlement_signal`) and no older
+setup is traded retrospectively.
 
 The first upgrade keeps the existing sizing mode; it does not automatically
 switch a live account to Fixed. Existing valid settings are retained. Legacy

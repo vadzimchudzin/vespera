@@ -55,6 +55,13 @@ all of its checks (halt, daily limit, proxy, region, candle source). It does
 not start again after an explicit Stop, a series halt, another pause or a
 failed settlement; a refused resume is logged as `auto_resume_refused` and
 notified. The server keeps its restart intent through this pause.
+After the final result is applied the resume uses the ordinary Start, then
+evaluates the latest closed candle once for the next ladder step. The entry is
+placed only when that candle still meets the strategy, its round remains open
+and no other bar was handled by the resumed session in between. A result that
+arrives after the next round has closed is journaled as
+`expired_settlement_signal` and does not chase the missed round; no setup,
+a series halt or the daily limit also leaves the ladder without a new entry.
 After bounded failure the durable provisional position remains blocked; a
 later reconciliation attempt or restart can resume checks. Paper and dry-run
 settlement still uses the Binance candle immediately. If the result cannot be

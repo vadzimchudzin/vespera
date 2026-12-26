@@ -11,6 +11,10 @@ function assert(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
+function equal(actual, expected, msg) {
+  assert(actual === expected, msg || `${actual} !== ${expected}`);
+}
+
 function stubLive() {
   return {
     async ping() {
@@ -856,6 +860,133 @@ async function run() {
     await switching;
     assert(engine.liveBalance.ok && engine.liveBalance.value === "12.34", "…and then the wallet");
     engine.dispose();
+  }
+
+  // The first live trade closes and Polymarket confirms its result: the ladder
+  // moves to the next step and the next entry is placed by itself, once.
+  {
+    const dir = tmpDir();
+    const bars = makeTrendBars({ n: 223, close: 110, trend: 0.05 });
+    const shift = Date.now() - 5_000 - bars[220].closeTs;
+    for (const b of bars) { b.openTs += shift; b.closeTs += shift; }
+    paintLong(bars, 219);
+
+    const orders = [];
+    let answer = null;
+    const live = {
+      ...stubLive(),
+      hasPrivateKey() { return true; },
+      async getQuote() {
+        return { ok: true, price: 0.5, minOrderSize: 1, feeRate: 0.07, feeExponent: 1, tokenId: "token-up", slug: "slug" };
+      },
+      async marketBuy(params) {
+        const orderId = `live-${orders.length + 1}`;
+        const evidence = { orderId, maker: "wallet", tokenId: "token-up", slug: "slug", side: params.side,
+          sizeUsd: params.sizeUsd, limitPrice: 0.5, feeRate: 0.07, feeExponent: 1 };
+        if (typeof params.onPrepared === "function") await params.onPrepared(evidence);
+        orders.push({ orderId, sizeUsd: params.sizeUsd, side: params.side });
+        return { ok: true, live: true, orderId, sizeUsd: params.sizeUsd, price: 0.5, limitPrice: 0.5,
+          shares: Number(params.sizeUsd) * 2, payout: 2, feeUsd: "0.01", tokenId: "token-up", slug: "slug", filled: true };
+      },
+      async resolvedOutcome() { return answer || { resolved: false }; },
+    };
+    const engine = new Engine({
+      userDataDir: dir,
+      settings: { mode: "auto", dryRun: false, baseUsd: "1.00", maxSteps: 6, timeframe: "15m" },
+      live,
+      market: fakeMarket(bars.slice(0, 219)),
+    });
+    await engine.start({ confirmLive: true });
+    engine.market.bars = bars.slice(0, 220);
+    await next(engine, bars, 219);
+    assert(engine.liveBet && engine.liveBet.side === "UP", "live entry opens on the closed signal bar");
+    equal(orders.length, 1);
+    equal(orders[0].sizeUsd, "1.00", "step 1 uses the base stake");
+
+    // The bar that settles the first trade also carries the next long setup.
+    paintLong(bars, 220);
+    engine.market.bars = bars.slice(0, 221);
+    await next(engine, bars, 220);
+    equal(engine.running, false, "no new entry before Polymarket confirms the result");
+    assert(engine.finalPending, "the close is provisional until the venue answers");
+    if (engine._finalReconcileTimer) clearTimeout(engine._finalReconcileTimer);
+    engine._finalReconcileTimer = null;
+    equal(engine.risk.step, 1, "the ladder does not move on the Binance close");
+    equal(orders.length, 1);
+
+    // Polymarket says the first UP bet lost: step 2 is due, and the setup on
+    // the latest closed bar still has an open round to trade.
+    answer = { resolved: true, outcome: "DOWN" };
+    const final = await engine.reconcileFinalSettlement({ attempts: 1, delayMs: 0 });
+    equal(final.ok, true, "final result is applied");
+    equal(engine.risk.step, 2, "a confirmed loss advances the ladder");
+    for (let i = 0; i < 60 && !engine.liveBet; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    await engine._barQueue;
+    assert(engine.liveBet, "the second trade opens by itself after the first closes");
+    equal(orders.length, 2, `exactly one new order, got ${orders.length}`);
+    equal(orders[1].sizeUsd, "2.00", "step 2 doubles the stake");
+    equal(orders[1].side, "UP", "the setup is evaluated again on the closed bar");
+    assert(engine.liveBet.roundOpenTs > bars[220].closeTs, "the second bet is on the next round, not the finished one");
+    equal(engine.liveBet.clientOrderId.endsWith("-2"), true, engine.liveBet.clientOrderId);
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    equal(orders.length, 2, "the resumed bar is not evaluated twice");
+    engine.stop();
+    engine.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // If Polymarket answers after the candidate's next round is already over,
+  // the ladder must not chase that missed signal.
+  {
+    const dir = tmpDir();
+    const bars = makeTrendBars({ n: 223, close: 110, trend: 0.05 });
+    const shift = Date.now() - 5_000 - 900_000 - bars[220].closeTs;
+    for (const b of bars) { b.openTs += shift; b.closeTs += shift; }
+    paintLong(bars, 219);
+    const orders = [];
+    let answer = null;
+    const live = {
+      ...stubLive(),
+      hasPrivateKey() { return true; },
+      async getQuote() { return { ok: true, price: 0.5, minOrderSize: 1, feeRate: 0.07, feeExponent: 1, tokenId: "token-up", slug: "slug" }; },
+      async marketBuy(params) {
+        const orderId = `late-${orders.length + 1}`;
+        const evidence = { orderId, maker: "wallet", tokenId: "token-up", slug: "slug", side: params.side,
+          sizeUsd: params.sizeUsd, limitPrice: 0.5, feeRate: 0.07, feeExponent: 1 };
+        if (typeof params.onPrepared === "function") await params.onPrepared(evidence);
+        orders.push(orderId);
+        return { ok: true, live: true, orderId, sizeUsd: params.sizeUsd, price: 0.5, limitPrice: 0.5,
+          shares: Number(params.sizeUsd) * 2, payout: 2, feeUsd: "0.01", tokenId: "token-up", slug: "slug", filled: true };
+      },
+      async resolvedOutcome() { return answer || { resolved: false }; },
+    };
+    const engine = new Engine({
+      userDataDir: dir,
+      settings: { mode: "auto", dryRun: false, baseUsd: "1.00", maxSteps: 6, timeframe: "15m" },
+      live,
+      market: fakeMarket(bars.slice(0, 219)),
+    });
+    await engine.start({ confirmLive: true });
+    engine.market.bars = bars.slice(0, 220);
+    await next(engine, bars, 219);
+    equal(orders.length, 1);
+    paintLong(bars, 220);
+    engine.market.bars = bars.slice(0, 221);
+    await next(engine, bars, 220);
+    if (engine._finalReconcileTimer) clearTimeout(engine._finalReconcileTimer);
+    engine._finalReconcileTimer = null;
+    answer = { resolved: true, outcome: "UP" };
+    equal((await engine.reconcileFinalSettlement({ attempts: 1, delayMs: 0 })).ok, true);
+    for (let i = 0; i < 30; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    await engine._barQueue;
+    equal(engine.running, true, "the session itself resumes");
+    equal(orders.length, 1, "the missed round is not traded after its close");
+    equal(engine.liveBet, null);
+    assert(engine.journal.entries.some((x) => x.type === "skip" && x.reason === "expired_settlement_signal"));
+    equal(engine.risk.step, 1, "a skipped expired setup leaves the ladder on the winning step");
+    engine.stop();
+    engine.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 
   console.log("paper engine tests ok");

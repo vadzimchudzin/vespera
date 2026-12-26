@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **After the first live trade closed, the second one never opened by itself.** The final Polymarket result was applied to the ladder (step 1 became 2 after a loss, or stayed at 1 after a win) and the session resumed, but the candle that closed the first round was marked handled before the result arrived — so the next step was never taken from a fresh signal. The resumed session now evaluates the latest closed candle once, after the ladder has moved: a still-valid setup opens the next trade automatically on the following round. A setup with no signal is skipped as usual; a result that arrives after that round has closed is journaled as `expired_settlement_signal` and never chases a missed round; a halt or daily limit still stops entries. The rest of the strategy, fees and ladder rules are unchanged.
+
 ## 0.31.13 — 2026-12-10
 
 ### Fixed
