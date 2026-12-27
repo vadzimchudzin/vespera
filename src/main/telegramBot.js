@@ -811,13 +811,24 @@ class TelegramBot {
   }
 
   _confirm(chatId, userId, state, action, text, label) {
-    const id = crypto.randomBytes(12).toString("hex");
     const owner = this._ownerSnapshot();
+    const fingerprint = this._riskFingerprint(state, action);
+    let id = null;
     this.store.update((config) => {
-      config.confirmations = config.confirmations.filter((row) =>
-        row.expiresAt > this.now() && (row.userId !== userId || row.action !== action)).slice(-19);
+      config.confirmations = config.confirmations.filter((row) => row.expiresAt > this.now()).slice(-19);
+      // Tapping Start again while nothing changed reuses the pending request:
+      // a second press must not silently invalidate the first confirmation button.
+      const existing = config.confirmations.find((row) => row.userId === userId && row.action === action &&
+        row.owner === owner.owner && row.ownerEpoch === owner.epoch && row.ownerActive === owner.active &&
+        row.fingerprint === fingerprint);
+      if (existing) {
+        existing.expiresAt = this.now() + CONFIRMATION_TTL_MS;
+        id = existing.id;
+        return;
+      }
+      id = crypto.randomBytes(12).toString("hex");
       config.confirmations.push({ id, userId, action, expiresAt: this.now() + CONFIRMATION_TTL_MS,
-        owner: owner.owner, ownerEpoch: owner.epoch, ownerActive: owner.active, fingerprint: this._riskFingerprint(state, action) });
+        owner: owner.owner, ownerEpoch: owner.epoch, ownerActive: owner.active, fingerprint });
     });
     return this._reply(chatId, text, [
       [{ text: label, callback_data: `confirm:${id}`, style: ["live_start", "emergency_reset"].includes(action) ? "danger" : "primary" }],

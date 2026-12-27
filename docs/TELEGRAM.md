@@ -36,6 +36,9 @@ Status, balance, strategy, mode, Start, Stop, New series and a restricted set of
 settings use the same execution and risk checks as the desktop. Start enables
 automatic strategy execution; individual strategy bets need no approval.
 Real-money Start and New series require a short-lived, single-use confirmation.
+A repeated Start request while the round, owner and risk settings are unchanged
+reuses the same pending confirmation, so pressing Start twice does not cancel
+the first button.
 Stop is immediate and does not close an open position. An unknown order cannot be
 released on trust; New series never cancels a position or resets the daily result.
 
