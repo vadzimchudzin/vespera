@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.25
+
+### Fixed
+
+- **A lost order outcome no longer stops the ladder until someone presses Check order.** When a running session cannot prove whether its entry filled, it still pauses under the same lock and never posts again, but now reads the outcome every 30 seconds for up to an hour. Once Polymarket proves a fill or a zero fill, it is booked through the Check order path and the session starts again with every check of Start (halt and daily limit still apply). Stop cancels the watch. A restart of the server during such a pause still needs Check order.
+
 ## 0.31.24
 
 ### Fixed

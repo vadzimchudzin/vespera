@@ -49,6 +49,9 @@ const QUOTE_RETRY_MS = 700;
 const HOLD_POLL_MS = 2000;
 const FILL_CHECK_ATTEMPTS = 5;
 const RESTING_CANCELED = /^(?:CANCELED|CANCELLED|CANCELED_MARKET_RESOLVED|EXPIRED)$/;
+// An unknown entry order is read again every 30 s for up to an hour.
+const ORDER_CHECK_MS = 30_000;
+const ORDER_CHECK_LIMIT = 120;
 const ROUND_CLOSE_MARGIN_MS = 10000;
 // A matched resting order is proven from the round's trade history once the round has closed.
 const RESTING_PROOF_GRACE_MS = 120000;
@@ -71,7 +74,7 @@ function maxEntryPriceOf(value) {
 }
 
 class Engine {
-  constructor({ userDataDir, settings, market, live, holdPollMs, restingProofGraceMs } = {}) {
+  constructor({ userDataDir, settings, market, live, holdPollMs, restingProofGraceMs, orderCheckMs, orderCheckLimit } = {}) {
     this.userDataDir = userDataDir;
     this.settings = normalizeSettings({ ...DEFAULTS, ...(settings || {}) }, {}, { strict: false });
     this.running = false;
@@ -104,6 +107,10 @@ class Engine {
     this._resumeAfterFinal = false;
     this._venuePauseBeforeFinal = null;
     this._settlementContinuation = null;
+    // An unknown entry order is read again until the venue proves its outcome (see _watchUnknownOrder).
+    this._orderCheck = null;
+    this.orderCheckMs = Number(orderCheckMs) > 0 ? Number(orderCheckMs) : ORDER_CHECK_MS;
+    this.orderCheckLimit = Number(orderCheckLimit) > 0 ? Number(orderCheckLimit) : ORDER_CHECK_LIMIT;
     this._restorePaper();
     this._appliedSettlementIds = new Set(this.journal.restoreEntries
       .filter((entry) => entry.type === "settled" && entry.clientOrderId)
@@ -1023,6 +1030,7 @@ class Engine {
   }
 
   stop() {
+    this._cancelOrderCheck();
     this._executionGeneration += 1;
     this._resumeAfterFinal = false;
     this._venuePauseBeforeFinal = null;
@@ -1716,6 +1724,7 @@ class Engine {
   dispose() {
     if (this._disposed) return;
     this._endPaperChartRun();
+    this._cancelOrderCheck();
     this._disposed = true;
     this._executionGeneration += 1;
     this._liveBalanceGeneration += 1;
@@ -2065,15 +2074,84 @@ class Engine {
     }
   }
 
-  _pauseUnknownOrder() {
+  _pauseUnknownOrder({ watch = false } = {}) {
     this._executionGeneration += 1;
     this._endPaperChartRun();
     this.running = false;
     this._stopHealth();
     this.pauseReason = "order_outcome_unknown: check the order on Polymarket before resuming";
     this.status = "paused";
+    // Armed before the events go out: they must already say that the session intends to go on.
+    if (watch) this._watchUnknownOrder();
     this.emit("log", { level: "error", message: this.pauseReason });
     this.emit("status", this.status);
+  }
+
+  _orderCheckPending() {
+    const check = this._orderCheck;
+    return Boolean(check && !this._disposed && check.generation === this._executionGeneration &&
+      this.journal.pendingOrder() === check.pending);
+  }
+
+  _cancelOrderCheck() {
+    if (this._orderCheck) clearTimeout(this._orderCheck.timer);
+    this._orderCheck = null;
+  }
+
+  /**
+   * A running session lost the outcome of its entry order. The venue often proves it minutes later, so keep reading
+   * it (never posting or cancelling) under the same lock. Once proven, the result is booked by the Check order path
+   * and the session starts again with every check of Start. Stop or any other execution change drops the watch.
+   */
+  _watchUnknownOrder() {
+    this._cancelOrderCheck();
+    const pending = this.journal.pendingOrder();
+    if (!pending || pending.test || pending.action === "SELL") return;
+    const check = { pending, generation: this._executionGeneration, attempts: 0, timer: null };
+    const next = () => {
+      check.timer = setTimeout(tick, this.orderCheckMs);
+      check.timer.unref?.();
+    };
+    const tick = async () => {
+      if (this._orderCheck !== check || !this._orderCheckPending()) return;
+      const orderId = (pending.prepared || pending.evidence)?.orderId;
+      check.attempts += 1;
+      try {
+        const inspected = orderId ? await this.inspectPendingOrder() : null;
+        if (this._orderCheck !== check || !this._orderCheckPending()) return;
+        if (inspected?.ok && ["canceled_unfilled", "filled"].includes(inspected.kind)) {
+          let resolved;
+          this._resolvingForResume = true;
+          try {
+            resolved = await this.resolvePendingOrder({
+              clientOrderId: pending.clientOrderId, orderId, confirm: true,
+              expectedKind: inspected.kind === "canceled_unfilled" ? inspected.kind : undefined,
+            });
+          } finally { this._resolvingForResume = false; }
+          if (this._orderCheck !== check || check.generation !== this._executionGeneration) return;
+          if (resolved.ok) {
+            this._orderCheck = null;
+            const result = await this.start({ confirmLive: true });
+            if (result?.ok) {
+              this.emit("log", { level: "info", message: `auto_resumed: order outcome proven (${inspected.kind}), the series continues` });
+            } else if (result?.reason !== "final_settlement_pending") {
+              this.notify("halt", "Auto not resumed", String(result?.reason || "start_refused"));
+              this.emit("status", this.status);
+            }
+            return;
+          }
+        }
+      } catch (err) {
+        this.emit("log", { level: "warn", message: `order_check_error: ${String(err.message || err)}` });
+      }
+      if (this._orderCheck !== check) return;
+      if (check.attempts < this.orderCheckLimit) return next();
+      this._orderCheck = null;
+      this.notify("halt", "Order still unproven", "Automatic checks ended. Use Check order.");
+      this.emit("status", this.status);
+    };
+    this._orderCheck = check;
+    next();
   }
 
   async inspectPendingOrder() {
@@ -2116,7 +2194,7 @@ class Engine {
     this._stopHealth();
     this.pauseReason = null;
     this.status = this.risk.halted ? "halt" : "stopped";
-    this.emit("status", this.status);
+    if (!this._resolvingForResume) this.emit("status", this.status);
     return { ok: true, kind: "canceled_unfilled", state: this.snapshot() };
   }
 
@@ -2525,12 +2603,13 @@ class Engine {
           return null;
         }
         const message = String(err.message || err);
+        const wasRunning = this.running;
         this.journal.write({ type: "order_error", mode: "auto", code: err.code || null, message });
         this.status = "watching";
         this.emit("log", { level: "error", message: `live_order_error: ${message}` });
         this._onOrderError(err, message);
         if (err.code === "budget_exceeded") this.pause("budget_exceeded: refreshed order cost exceeds the remaining budget");
-        if (err.ambiguous || accepted) this._pauseUnknownOrder();
+        if (err.ambiguous || accepted) this._pauseUnknownOrder({ watch: wasRunning });
         return null;
       }
     }
@@ -3043,7 +3122,7 @@ class Engine {
     return {
       version: require("../../package.json").version,
       running: this.running,
-      autoResumePending: Boolean(this._resumeAfterFinal || this._waitingForVenue()),
+      autoResumePending: Boolean(this._resumeAfterFinal || this._waitingForVenue() || this._orderCheckPending()),
       status: this.status,
       mode: this.mode,
       strategyId: this.strategyId,
