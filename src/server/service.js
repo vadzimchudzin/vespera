@@ -293,7 +293,8 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
     } catch { /* Telegram delivery is isolated from Engine events */ }
     const status = typeof event.payload === "string" ? event.payload : state && state.status;
     // a pause that ends by itself keeps the wish to run: the venue is down, or the final result of a trade is awaited
-    const venueDown = status === "venue_down" || (status === "paused" && state && /^(venue_down|final_settlement_pending):/.test(state.pauseReason || ""));
+    const venueDown = status === "venue_down" || (status === "paused" && state && /^(venue_down|final_settlement_pending):/.test(state.pauseReason || "")) ||
+      (status === "paused" && state?.autoResumePending === true && /^order_outcome_unknown:/.test(state.pauseReason || ""));
     const explicitStatus = event.type === "status" && typeof event.payload === "string";
     if (!closing && status && ["stopped", "halt", "paused", "daily_limit"].includes(status) && !venueDown && owner.desiredRunning &&
         (explicitStatus || engineSeenRunning)) {

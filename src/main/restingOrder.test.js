@@ -98,7 +98,9 @@ async function run() {
       settings: { mode: "auto", dryRun: false, baseUsd: "5.00", entryStyle: "limit", maxEntryPrice: 0.73 } });
     e.running = true;
     if (scenario === "cancel-race") e.settings.holdSeconds = 5;
-    await e._openFromSignal(signal, roundBar());
+    // the traded round is the one after the signal bar, 15m long
+    const sClose = Date.now() + 10060 - 900_000;
+    await e._openFromSignal(signal, { ...bar, openTs: sClose - 899_999, closeTs: sClose });
     assert.equal(posts, 1, scenario);
     assert.equal(cancels, scenario === "cancel-race" ? 1 : 0, "do not cancel a terminal order twice");
     if (scenario === "late" || scenario === "cancel-race") {
@@ -201,6 +203,71 @@ async function run() {
     e.dispose();
   }
 
+  // A running session whose entry outcome is lost reads it again and goes on once the zero is proven.
+  for (const stopped of [false, true]) {
+    let proven = false, reads = 0, starts = 0;
+    const e = engine({
+      async inspectOrder(pending) {
+        reads++;
+        return proven ? { ok: true, kind: "canceled_unfilled", evidence: { orderId: HASH, maker: "m", tokenId: "t1",
+          status: "CLOSED_ROUND_NO_TRADES", matched: 0, tradeIds: [] } } : { ok: false, reason: "order_not_terminal" };
+      },
+    });
+    e.orderCheckMs = 5;
+    e.start = async () => { starts++; return { ok: true }; };
+    e.journal.beginOrder({ clientOrderId: "lost", mode: "auto", side: "UP" });
+    e.journal.attachOrderEvidence("lost", { orderId: HASH, maker: "m", tokenId: "t1" });
+    e._pauseUnknownOrder();
+    e._watchUnknownOrder();
+    assert.equal(e.snapshot().autoResumePending, true);
+    await new Promise(r => setTimeout(r, 40));
+    assert.ok(reads > 0 && e.journal.pendingOrder(), "unproven outcome keeps the lock");
+    assert.equal(starts, 0);
+    if (stopped) e.stop();
+    proven = true;
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(Boolean(e.journal.pendingOrder()), stopped);
+    assert.equal(starts, stopped ? 0 : 1);
+    assert.equal(e.snapshot().autoResumePending, false);
+    e.dispose();
+  }
+
+  // The whole path: signal, resting order, unproven at the close, proven later, session goes on.
+  {
+    let proven = false, starts = 0;
+    const e = engine({
+      async restingOrder() { return { ok: false, reason: "order_lookup_unavailable" }; },
+      async cancelOrder() { return { ok: false, reason: "down" }; },
+      async inspectOrder() {
+        return proven ? { ok: true, kind: "canceled_unfilled", evidence: { orderId: HASH, maker: "m", tokenId: "t1",
+          status: "CLOSED_ROUND_NO_TRADES", matched: 0, tradeIds: [] } } : { ok: false, reason: "order_not_terminal" };
+      },
+      async marketBuy(p) {
+        p.onPrepared?.({ orderId: HASH, maker: "m", tokenId: "t1", sizeUsd: p.sizeUsd });
+        return { ok: true, live: true, resting: true, orderId: HASH, sizeUsd: p.sizeUsd, shares: 10, limitPrice: 0.5, price: 0.5, tokenId: "t1", slug: "s1" };
+      },
+    });
+    e.orderCheckMs = 5;
+    e.restingProofGraceMs = 1;
+    e.running = true;
+    const seen = [];
+    e.on((evt) => { if (evt.type === "status") seen.push([e.status, e.snapshot().autoResumePending]); });
+    const step = e.risk.step;
+    // the traded round is the one after the signal bar, 15m long
+    const sClose = Date.now() + 10060 - 900_000;
+    await e._openFromSignal(signal, { ...bar, openTs: sClose - 899_999, closeTs: sClose });
+    assert.ok(e.journal.pendingOrder(), "the outcome is unknown at first");
+    assert.deepStrictEqual(seen.at(-1), ["paused", true], "the pause already says the session will go on");
+    e.start = async () => { starts++; return { ok: true }; };
+    proven = true;
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(e.journal.pendingOrder(), null);
+    assert.equal(starts, 1);
+    assert.equal(e.risk.step, step, "an unfilled order does not move the ladder");
+    assert.ok(!seen.some(([status]) => status === "stopped"));
+    e.dispose();
+  }
+
   // The snapshot is what the panel reads: a field missing here silently resets the UI
   // to its default while the engine keeps the saved value.
   {
@@ -226,7 +293,9 @@ async function run() {
       },
     });
     e.running = true;
-    await e._openFromSignal(signal, roundBar());
+    // the traded round is the one after the signal bar, 15m long
+    const sClose = Date.now() + 10060 - 900_000;
+    await e._openFromSignal(signal, { ...bar, openTs: sClose - 899_999, closeTs: sClose });
     assert.strictEqual(bets(e).length, 1, "the resting fill is booked as a bet");
     assert.strictEqual(e.status, "waiting_settlement");
     assert.ok(e.journal.entries.some((x) => x.type === "order_live" && x.orderId === HASH), "an open resting order is journaled first");
@@ -329,7 +398,9 @@ async function run() {
       settleResting: (args) => venue.settleResting(args),
     });
     e.running = true;
-    await e._openFromSignal(signal, roundBar());
+    // the traded round is the one after the signal bar, 15m long
+    const sClose = Date.now() + 10060 - 900_000;
+    await e._openFromSignal(signal, { ...bar, openTs: sClose - 899_999, closeTs: sClose });
     assert.deepStrictEqual(cancelled, [HASH], "the unfilled rest is withdrawn");
     assert.strictEqual(bets(e).length, 1, `the partial maker fill is booked (pause: ${e.pauseReason})`);
     assert.strictEqual(e.liveBet.shares, 6);
@@ -348,7 +419,9 @@ async function run() {
       async settleResting() { const err = new Error("order_outcome_unknown: trade_lookup_unavailable"); err.code = "order_outcome_unknown"; err.ambiguous = true; throw err; },
     });
     e.running = true;
-    await e._openFromSignal(signal, roundBar());
+    // the traded round is the one after the signal bar, 15m long
+    const sClose = Date.now() + 10060 - 900_000;
+    await e._openFromSignal(signal, { ...bar, openTs: sClose - 899_999, closeTs: sClose });
     assert.strictEqual(e.running, false);
     assert.ok(/order_outcome_unknown/.test(String(e.pauseReason)), e.pauseReason);
     assert.ok(e.journal.pendingOrder(), "the order stays pending until it is reconciled");
@@ -417,7 +490,9 @@ async function run() {
       async settleResting() { throw new Error("unreachable"); },
     });
     e.running = true;
-    await e._openFromSignal(signal, roundBar());
+    // the traded round is the one after the signal bar, 15m long
+    const sClose = Date.now() + 10060 - 900_000;
+    await e._openFromSignal(signal, { ...bar, openTs: sClose - 899_999, closeTs: sClose });
     assert.strictEqual(e.status, "paused");
     assert.ok(e.journal.pendingOrder(), "possibly matched shares must stay locked");
     assert.ok(!e.journal.entries.some((x) => x.type === "order_closed" && x.filled === false));
@@ -436,7 +511,9 @@ async function run() {
       async settleResting() { throw new Error("unreachable"); },
     });
     e.running = true;
-    await e._openFromSignal(signal, roundBar());
+    // the traded round is the one after the signal bar, 15m long
+    const sClose = Date.now() + 10060 - 900_000;
+    await e._openFromSignal(signal, { ...bar, openTs: sClose - 899_999, closeTs: sClose });
     assert.strictEqual(e.running, false, "an order that may still be live pauses the session");
     assert.ok(/order_outcome_unknown/.test(String(e.pauseReason)), e.pauseReason);
     assert.ok(e.journal.entries.some((x) => x.type === "order_cancel" && x.ok === false));
