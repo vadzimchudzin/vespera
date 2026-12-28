@@ -22,16 +22,11 @@ async function submitSell(adapter, { tokenId, shares, onPrepared, isActive = () 
         !Array.isArray(info.json.t) || !info.json.t.some(outcome => outcome.t === String(tokenId)))
       return fail("sale_market_metadata");
     exchangeVersion = version === "v2" ? 3 : 2;
-    if (exchangeVersion === 3) {
-      adapter._syncClientIdentity();
-      const approval = await adapter.positionApproval(tokenId);
-      if (approval !== "set") return fail(`sale_position_approval_${approval}`);
-    }
     // An absent field is not proof that the venue charges no fee.
     if (!Object.prototype.hasOwnProperty.call(info.json, "fd")) return fail("sale_fee_unavailable");
     const fd = info.json.fd;
     if (fd === null) schedule = { feeRate: 0, feeExponent: 1 };
-    else if (fd.r != null && fd.r !== "" && fd.e != null && fd.e !== "" && Number.isFinite(Number(fd.r)) && Number(fd.r) >= 0 && Number.isFinite(Number(fd.e)) && Number(fd.e) > 0)
+    else if (fd && fd.r != null && fd.r !== "" && fd.e != null && fd.e !== "" && Number.isFinite(Number(fd.r)) && Number(fd.r) >= 0 && Number.isFinite(Number(fd.e)) && Number(fd.e) > 0)
       schedule = { feeRate: Number(fd.r), feeExponent: Number(fd.e) };
     else return fail("sale_fee_unavailable");
   } catch { return fail("sale_book_unavailable"); }
@@ -41,6 +36,11 @@ async function submitSell(adapter, { tokenId, shares, onPrepared, isActive = () 
   let signed, evidence;
   try {
     adapter._syncClientIdentity();
+    if (exchangeVersion === 3) {
+      const approval = await adapter.positionApproval(tokenId);
+      if (approval !== "set") return fail(`sale_position_approval_${approval}`);
+      if (!isActive()) return fail("sale_cancelled");
+    }
     const walletType = adapter.resolvedWalletType();
     const order = buildOrder({ tokenId, makerAmount: plan.sharesMicro, takerAmount: plan.minimumProceedsMicro,
       maker: adapter.walletAddress, signer: walletType === "DEPOSIT_WALLET" ? adapter.walletAddress : adapter.signerAddress() || adapter.walletAddress,

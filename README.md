@@ -2,7 +2,7 @@
 
 Glass desktop terminal for BTC 15m Polymarket Up/Down.
 
-**v0.26.2.** SMA/EMA 200/20 on a **closed** candle `S`, bet on **S+1**. Arrow sits on the entry candle. Auto prices the live Polymarket round and sends **CLOB V2** signed orders once the wallet, a signing key and the derived CLOB keys are in the API panel.
+**V2money (package 0.28.2, main fixes integrated through 0.31.12).** SMA/EMA 200/20 on a **closed** candle `S`, bet on **S+1**. Arrow sits on the entry candle. Auto prices the live Polymarket round and sends **CLOB V2** signed orders once the wallet, a signing key and the derived CLOB keys are in the API panel.
 
 **Для следующих агентов:** [подробный отчёт и передача проекта](#отчёт-и-передача-проекта--2026-10-06) · [ROADMAP](ROADMAP.md) · [правила Zero Mode](docs/ZERO_MODE.md). Публикация релиза не означает слияние PR в `main`; перед продолжением сверяйте GitHub.
 
@@ -32,6 +32,24 @@ apply a setup, start real trading, obtain signing credentials or release safety
 locks. Requests have budget/time/token caps and structured-response validation;
 validate a candidate in the approximate Paper lab before considering it.
 See [AI configuration and limitations](docs/AI.md).
+
+**Paper agents.** The Agents panel runs eight paper agents across Polymarket:
+bundle and ladder arbitrage, crypto levels, daily weather, favourites, near-resolution
+and forecast checks through the AI advisor, and a shadow maker. Fills walk real CLOB
+books with taker fees; Kelly sizing, per-trade/market/event/sector/agent limits and
+daily-loss/drawdown halts apply; no real money and no signing — live mode is closed
+until an edge certificate exists. Telegram: `/agents`, `/agents_report`,
+`/agents_stop`, `/agents_start`. Agents → V2 runs the V2 paper test: a9 latency
+arbitrage and a10 LP with rewards on live feeds, in their own paper account at the
+pre-registered scale, with the certificates filled in as the data come. See
+[Agents](docs/AGENTS.md) (in Russian).
+
+**Data collector (V2).** `npm run collect` records Polymarket CLOB books, Chainlink
+price and TWAP-60, fills, Binance and each Up/Down window's terms and official result
+for BTC/ETH/SOL/XRP × 5m–1d into hourly brotli files (about 2–2.6 GB a day);
+`npm run collect -- check today` verifies a day and rebuilds the window results from
+the data. A separate program for an always-on machine; not part of the app package.
+See [Collector](docs/COLLECTOR.md) (in Russian).
 
 **Research lab.** Backtest an exact saved setup and compare up to ten independent
 forward Paper books, sharing feeds by market/timeframe. Balance, series and results
@@ -121,8 +139,8 @@ npm start
 Bump `version` in `package.json`, add a `CHANGELOG` line, tag:
 
 ```bash
-git tag v0.26.2
-git push origin v0.26.2
+git tag v0.28.2
+git push origin v0.28.2
 ```
 
 GitHub Actions builds:

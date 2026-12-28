@@ -2206,7 +2206,7 @@ class Engine {
       if (existing && (!orderId || existing.orderId === orderId)) return { ok: true, alreadyResolved: true, order: existing };
       return { ok: false, reason: "no_pending_order" };
     }
-    if (this._opening) return { ok: false, reason: "order_submission_in_progress" };
+    if (this._opening || this._saleClosing) return { ok: false, reason: "order_submission_in_progress" };
     if (pending.action === "SELL") return this._resolveSale({ clientOrderId, orderId, confirm });
     if (pending.clientOrderId !== clientOrderId) return { ok: false, reason: "client_order_id_mismatch" };
     if (confirm !== true || !orderId) return { ok: false, reason: "confirmation_required" };
@@ -2359,16 +2359,21 @@ class Engine {
       if (!this.liveBet || this.liveBet.clientOrderId !== pending.positionId || this.finalPending)
         return { ok: false, reason: "sale_position_mismatch" };
       const inspected = await this.inspectPendingOrder();
+      // A concurrent resolver may have consumed this intent while we read venue evidence.
+      if (this.journal.pendingOrder() !== pending) return { ok: false, reason: "pending_order_changed" };
       if (!inspected?.ok || inspected.kind !== "sold" || inspected.sale?.orderId !== orderId || inspected.evidence?.orderId !== orderId)
         return { ok: false, reason: inspected?.reason || "sale_unconfirmed" };
-      const calculated = applySale(this.liveBet, inspected.sale);
-      if (!calculated.ok) return calculated;
-      const row = calculated.complete
-        ? { type: "settled", ...calculated.settled, saleClientOrderId: clientOrderId, saleEvidence: inspected.evidence }
-        : { type: "sale_progress", mode: "auto", saleClientOrderId: clientOrderId, positionId: pending.positionId,
-            bet: calculated.bet, saleEvidence: inspected.evidence };
-      try { recorded = this.journal.write(row); } catch { recorded = find(); }
-      if (!recorded) return { ok: false, reason: "persistence_failed" };
+      recorded = find();
+      if (!recorded) {
+        const calculated = applySale(this.liveBet, inspected.sale);
+        if (!calculated.ok) return calculated;
+        const row = calculated.complete
+          ? { type: "settled", ...calculated.settled, saleClientOrderId: clientOrderId, saleEvidence: inspected.evidence }
+          : { type: "sale_progress", mode: "auto", saleClientOrderId: clientOrderId, positionId: pending.positionId,
+              bet: calculated.bet, saleEvidence: inspected.evidence };
+        try { recorded = this.journal.write(row); } catch { recorded = find(); }
+        if (!recorded) return { ok: false, reason: "persistence_failed" };
+      }
     }
     if (recorded.type === "settled") {
       if (!this._appliedSettlementIds.has(pending.positionId)) {

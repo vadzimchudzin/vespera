@@ -120,6 +120,29 @@ The CSV contains settled trades; stderr includes rejections, remaining positions
 For button and halt checks with simulated Telegram transport, run
 `node src/main/telegramIntegration.test.js`.
 
+## Paper agents
+
+`/agents` shows the paper agents desk ([AGENTS](AGENTS.md)) with Status, Stop,
+Start and Report buttons; the menu has an **Agents** button too. `/agents_report`
+sends the day's report, `/agents_stop` is the emergency stop (no new paper trades,
+open positions are held to resolution), `/agents_start` clears a manual stop or
+starts the desk. Automatic halts — the daily loss and the drawdown from the peak —
+are cleared only in the app (Agents → Clear halt); Telegram answers with that
+instruction. The desk never trades real money, so none of these need a confirmation.
+
+Approved users receive halts, the daily report (at 06:00 UTC by default) and, while
+"Trades to Telegram" is on, a digest of paper trades every 60 minutes (0 sends each
+trade). The commands act on the desk of the current executor: the server in Zero
+Mode, otherwise this computer; each keeps its own paper book.
+
+The V2 lanes (a9 latency arbitrage, a10 LP with rewards) have their own paper
+account: `/agents` shows a V2 block apart from the desk's agents, and the daily
+report has a V2 section with both certificates. Approved users are also told when
+a9's kill switch fires, when a9's verdict is taken, when an a10 phase closes, and
+when the watchdog sees a lane down or a feed silent for 3 minutes (and again when
+it is back). Stop and the emergency stop pause the lanes too; automatic halts do
+not.
+
 ## Delivery and limits
 
 Updates are durably marked before handling commands. Replayed updates never

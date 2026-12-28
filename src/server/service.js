@@ -23,6 +23,8 @@ const METHODS = new Set([
   "deriveKeys", "setStrategy", "resetPaper", "getSettings", "saveSettings", "exportCsv", "depositAssets",
   "depositAddress", "depositStatus",
   "telegramStatus", "telegramConfigure", "telegramPair", "telegramTest", "telegramDisconnect",
+  "agentsStatus", "agentsConfigure", "agentsStart", "agentsStop", "agentsKill", "agentsResume", "agentsAgent",
+  "agentsReport", "agentsRing", "agentsReset",
 ]);
 const SECRET_KEYS = /^(api.?key|api.?secret|api.?passphrase|private.?key|proxy.?url|server.?token|auth.?token|reset.?new.?token|device.?proof|reset.?code|telegram.?token|token|authorization|credentials|bundle)$/i;
 
@@ -43,12 +45,15 @@ const AI_PROVIDER_FAILURES = new Set([
   "ai_context_too_small", "ai_prompt_too_large", "ai_response_invalid",
   "ai_response_invalid_json", "ai_response_invalid_patch", "ai_response_secret_echo", "ai_response_too_large",
 ]);
-// Research and setup methods only touch virtual books and the setup library, never the venue.
+// Research, setup and paper-agent methods only touch virtual books and the setup library, never the venue.
 const VIRTUAL_METHODS = new Set([
   "runBacktest", "startPaperRuns", "stopPaperRun", "researchStatus", "researchReport", "exportResearch",
   "listSetups", "saveSetup", "applySetup", "copySetup", "importSetup", "exportSetup",
   "renameSetup", "deleteSetup",
+  "agentsStatus", "agentsConfigure", "agentsStart", "agentsStop", "agentsKill", "agentsResume", "agentsAgent",
+  "agentsReport", "agentsRing", "agentsReset",
 ]);
+const AGENT_VIEWS = Object.freeze({ status: "agentsStatus", ring: "agentsRing", report: "agentsReport" });
 function isDefiniteRefusal(method, error) {
   const code = error && error.code;
   if (typeof code !== "string") return false;
@@ -472,6 +477,17 @@ function createService({ userDataDir, token, resetCode = "", host, hostFactory, 
         const state = await activeHost.call("snapshot");
         refreshRedactions();
         return send(res, 200, { state: clean(state, 0, redactions), execution: executionStatus(state) });
+      }
+      if (req.method === "GET" && url.pathname === "/v1/agents") {
+        // the paper agents' views, polled by the desktop panel and the ring window without touching the command ledger
+        const view = url.searchParams.get("view") || "status";
+        const period = url.searchParams.get("period") || "day";
+        if (!Object.hasOwn(AGENT_VIEWS, view)) throw new ServiceError("invalid_view");
+        if (!["day", "week", "all"].includes(period)) throw new ServiceError("invalid_period");
+        if (owner.owner !== "server") return send(res, 200, { ok: false, reason: "not_server_owner" });
+        const result = await activeHost.call(AGENT_VIEWS[view], [view === "report" ? { period } : {}]);
+        refreshRedactions();
+        return send(res, 200, clean(result, 0, redactions));
       }
       if (req.method === "GET" && url.pathname === "/v1/events") {
         const after = url.searchParams.get("after") || "0";

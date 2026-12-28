@@ -302,7 +302,7 @@ class AIAdvisor {
     const body = await this._request("https://openrouter.ai/api/v1/models", null, {
       method: "GET", timeoutMs: config.timeoutMs, maxBytes: 10 * 1024 * 1024,
     });
-    if (!Array.isArray(body.data) || body.data.length > 10000) throw fail("ai_models_invalid");
+    if (!Array.isArray(body?.data) || body.data.length > 10000) throw fail("ai_models_invalid");
     const models = [];
     for (const row of body.data) {
       if (!isRecord(row) || typeof row.id !== "string" || row.id.length > 128 || !isRecord(row.pricing)) continue;
@@ -333,14 +333,14 @@ class AIAdvisor {
     return text;
   }
 
-  _findModelPricing(models, modelId) {
+  _findModelPricing(models, modelId, maxTokens = this.state.config.maxTokens) {
     const model = models.find((row) => row.id === modelId);
     if (!model || !model.pricing || !Number.isFinite(model.pricing.prompt) || !Number.isFinite(model.pricing.completion)) throw fail("ai_pricing_unknown");
-    if (model.contextLength != null && model.contextLength < MAX_INPUT_TOKENS + this.state.config.maxTokens) throw fail("ai_context_too_small");
+    if (model.contextLength != null && model.contextLength < MAX_INPUT_TOKENS + maxTokens) throw fail("ai_context_too_small");
     return model;
   }
 
-  _reserve(amountUsd) {
+  _reserve(amountUsd, { throttleRecommendation = true } = {}) {
     this._today();
     const ceiling = Math.ceil(amountUsd * 1e6) / 1e6;
     // Compare at the same six-decimal precision as the persisted budget ledger.
@@ -352,7 +352,7 @@ class AIAdvisor {
     this.state.spentTodayUsd = nextSpent;
     this.state.reservations.push(reservation);
     this.state.reservations = this.state.reservations.slice(-1000);
-    this.state.lastRequestAt = this.now();
+    if (throttleRecommendation) this.state.lastRequestAt = this.now();
     this._persist();
     return reservation;
   }
@@ -403,6 +403,58 @@ class AIAdvisor {
     return { ...identity, digest, sizeBytes: model.size };
   }
 
+  // --- the agents desk -------------------------------------------------------------------------------------------
+  // The desk's paper agents ask short JSON questions through the same key, model and budget as the recommendations:
+  // OpenRouter only (a price per token is what bounds each question), within maxRequestUsd and the daily budget.
+  agentsAvailable() {
+    const config = this.state.config;
+    if (!config.enabled) return { ok: false, reason: "ai_disabled" };
+    if (config.provider !== "openrouter") return { ok: false, reason: "ai_agents_openrouter_only" };
+    if (!this._hasKey()) return { ok: false, reason: "ai_key_missing" };
+    return { ok: true, reason: null, model: config.model };
+  }
+
+  async _agentPricing(config, tokens) {
+    const hit = this._agentModel;
+    if (hit && hit.model === config.model && this.now() - hit.at < 3600000) return this._findModelPricing([hit.pricing], config.model, tokens);
+    const response = await this._request("https://openrouter.ai/api/v1/models", null, { method: "GET", timeoutMs: config.timeoutMs, maxBytes: 10 * 1024 * 1024 });
+    if (!Array.isArray(response?.data)) throw fail("ai_models_invalid");
+    const rows = response.data.filter((row) => isRecord(row) && row.id === config.model && isRecord(row.pricing))
+      .map((row) => ({ id: row.id, pricing: { prompt: parsePrice(row.pricing.prompt), completion: parsePrice(row.pricing.completion) },
+        contextLength: Number.isInteger(Number(row.context_length)) ? Number(row.context_length) : null }));
+    const pricing = this._findModelPricing(rows, config.model, tokens);
+    this._agentModel = { model: config.model, at: this.now(), pricing };
+    return pricing;
+  }
+
+  async agentQuery({ system, prompt, maxTokens } = {}) {
+    const ready = this.agentsAvailable();
+    if (!ready.ok) throw fail(ready.reason);
+    if (typeof system !== "string" || !system || Buffer.byteLength(system) > 4096 || typeof prompt !== "string" || !prompt) throw fail("ai_prompt_invalid");
+    if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES ||
+        Buffer.byteLength(system) + Buffer.byteLength(prompt) + 1024 > MAX_INPUT_TOKENS) throw fail("ai_prompt_too_large");
+    const config = { ...this.state.config };
+    const tokens = Math.min(1024, Math.max(64, Math.floor(Number(maxTokens)) || 300));
+    const key = this.secretStore.value.apiKey;
+    const pricing = await this._agentPricing(config, tokens);
+    const current = this.agentsAvailable();
+    if (!current.ok) throw fail(current.reason);
+    if (current.model !== config.model || this.secretStore.value.apiKey !== key) throw fail("ai_config_changed");
+    const worstCost = MAX_INPUT_TOKENS * pricing.pricing.prompt + tokens * pricing.pricing.completion;
+    if (!Number.isFinite(worstCost) || worstCost < 0 || worstCost > config.maxRequestUsd) throw fail("ai_budget_exceeded");
+    // Desk calls share the spend ledger, not the user recommendation throttle.
+    const reservation = this._reserve(worstCost, { throttleRecommendation: false });
+    const result = await this._request("https://openrouter.ai/api/v1/chat/completions", {
+      model: config.model, messages: [{ role: "system", content: system }, { role: "user", content: prompt }],
+      max_tokens: tokens, response_format: { type: "json_object" },
+      provider: { max_price: { prompt: pricing.pricing.prompt * 1e6, completion: pricing.pricing.completion * 1e6 }, require_parameters: true },
+    }, { timeoutMs: config.timeoutMs, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" } });
+    const settled = this._settle(reservation, result?.usage, tokens, MAX_INPUT_TOKENS);
+    const content = result?.choices?.[0]?.message?.content;
+    if (typeof content !== "string" || Buffer.byteLength(content) > MAX_RESPONSE_BYTES) throw fail("ai_response_invalid");
+    return { content, costUsd: settled ? Number(result.usage.cost.toFixed(6)) : reservation.amountUsd, model: config.model };
+  }
+
   async recommend({ id, version, locale } = {}) {
     if (this.busy) throw fail("ai_busy");
     const config = { ...this.state.config };
@@ -429,11 +481,11 @@ class AIAdvisor {
         const response = await this._request("https://openrouter.ai/api/v1/models", null, {
           method: "GET", timeoutMs: config.timeoutMs, maxBytes: 10 * 1024 * 1024,
         });
-        if (!Array.isArray(response.data)) throw fail("ai_models_invalid");
+        if (!Array.isArray(response?.data)) throw fail("ai_models_invalid");
         const rows = response.data.filter((row) => isRecord(row) && typeof row.id === "string" && isRecord(row.pricing))
           .map((row) => ({ id: row.id, pricing: { prompt: parsePrice(row.pricing.prompt), completion: parsePrice(row.pricing.completion) },
             contextLength: Number.isInteger(Number(row.context_length)) ? Number(row.context_length) : null }));
-        pricing = this._findModelPricing(rows, config.model);
+        pricing = this._findModelPricing(rows, config.model, config.maxTokens);
       } else {
         safeLocalUrl(config.localUrl);
         if (this.localHardware().eligible !== true) throw fail("ai_local_hardware_insufficient");
@@ -467,7 +519,7 @@ class AIAdvisor {
           ], max_tokens: config.maxTokens, response_format: { type: "json_object" },
           provider: { max_price: { prompt: promptRate, completion: completionRate }, require_parameters: true },
         }, { timeoutMs: config.timeoutMs, headers: { authorization: `Bearer ${this.secretStore.value.apiKey}`, "content-type": "application/json" } });
-        const choice = result.choices?.[0]?.message?.content;
+        const choice = result?.choices?.[0]?.message?.content;
         if (typeof choice !== "string" || Buffer.byteLength(choice) > MAX_RESPONSE_BYTES) throw fail("ai_response_invalid");
         content = choice;
         usage = result.usage;
@@ -479,7 +531,7 @@ class AIAdvisor {
             { role: "user", content: prompt },
           ], format: "json", options: { num_predict: config.maxTokens },
         });
-        content = result.message?.content;
+        content = result?.message?.content;
         if (typeof content !== "string" || Buffer.byteLength(content) > MAX_RESPONSE_BYTES) throw fail("ai_response_invalid");
         usage = result.usage;
       }

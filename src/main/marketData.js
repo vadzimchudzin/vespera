@@ -182,24 +182,21 @@ class MarketData {
     return this.bars;
   }
 
-  async _fetchKlinesPage(limit, endTime, symbol = this.symbol, timeframe = this.timeframe) {
+  async _fetchKlinesPage(limit, endTime, symbol, timeframe, exchange = null) {
     let raw;
     let lastErr;
     const cap = Math.min(1000, Math.max(1, limit));
     const com = KLINE_HOSTS.filter((host) => !OTHER_EXCHANGE.test(host));
     const other = KLINE_HOSTS.filter((host) => OTHER_EXCHANGE.test(host));
     const order = [];
-    for (let pass = 0; pass < BINANCE_COM_REST_PASSES; pass += 1) order.push(...com);
-    order.push(...other);
+    if (exchange !== "us") for (let pass = 0; pass < BINANCE_COM_REST_PASSES; pass += 1) order.push(...com);
+    if (exchange !== "com") order.push(...other);
     for (const host of order) {
       let url = `${host}/api/v3/klines?symbol=${symbol}&interval=${timeframe}&limit=${cap}`;
       if (endTime != null) url += `&endTime=${endTime}`;
       try {
         raw = await this.fetchJson(url);
-        if (Array.isArray(raw)) {
-          this.feed.rest = host;
-          return raw;
-        }
+        if (Array.isArray(raw)) return { raw, host };
         lastErr = new Error(`klines_not_array from ${host}`);
       } catch (err) {
         lastErr = err;
@@ -209,19 +206,28 @@ class MarketData {
   }
 
   async loadHistory(limit = HISTORY_BARS, { emitHistory = true, beforeTs = null } = {}) {
-    const want = beforeTs == null
+    const dated = beforeTs != null;
+    const want = !dated
       ? Math.min(HISTORY_BARS, Math.max(200, Number(limit) || HISTORY_BARS))
       : Math.min(RESEARCH_HISTORY_BARS, Math.max(1, Math.trunc(Number(limit)) || HISTORY_BARS));
     const generation = this._lifecycleGeneration;
-    const request = ++this._historyRequest;
+    const request = dated ? null : ++this._historyRequest;
     const symbol = this.symbol;
     const timeframe = this.timeframe;
     let pages = [];
-    let endTime = beforeTs == null ? null : beforeTs - 1;
+    let endTime = dated ? beforeTs - 1 : null;
+    let exchange = null;
     while (pages.length < want) {
       const remaining = want - pages.length;
-      const raw = await this._fetchKlinesPage(remaining, endTime, symbol, timeframe);
-      if (generation !== this._lifecycleGeneration || request !== this._historyRequest) return this.bars;
+      const { raw, host } = await this._fetchKlinesPage(remaining, endTime, symbol, timeframe, exchange);
+      if (dated) {
+        if (generation !== this._lifecycleGeneration) throw new Error("historical_request_superseded");
+        // A date-bounded replay must not splice two exchanges or change the chart feed.
+        exchange = OTHER_EXCHANGE.test(host) ? "us" : "com";
+      } else {
+        if (generation !== this._lifecycleGeneration || request !== this._historyRequest) return this.bars;
+        this.feed.rest = host;
+      }
       if (!Array.isArray(raw) || !raw.length) break;
       pages = raw.concat(pages);
       if (raw.length < Math.min(1000, remaining)) break;
@@ -241,7 +247,7 @@ class MarketData {
     unique.sort((a, b) => Number(a[0]) - Number(b[0]));
     const raw = unique.slice(-want);
     const history = new Map(parseKlines(raw).map((bar) => [bar.openTs, bar]));
-    if (beforeTs != null) return [...history.values()].filter((bar) => bar.closeTs < beforeTs && bar.closeTs < Date.now());
+    if (dated) return [...history.values()].filter((bar) => bar.closeTs < beforeTs && bar.closeTs < Date.now());
     for (const bar of this.bars) if (!history.has(bar.openTs)) history.set(bar.openTs, bar);
     for (const [openTs, bar] of this._wsClosedBars) history.set(openTs, bar);
     const interval = INTERVAL_MS[timeframe] || 900_000;
