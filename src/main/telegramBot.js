@@ -540,7 +540,7 @@ class TelegramBot {
       state.mode === "auto" && state.settings?.dryRun === false ? [[button("Full reset", "reset")]] : [];
   }
 
-  _menuKeyboard(userId, state, code) {
+  _menuKeyboard(userId, state = {}, code = "stopped") {
     const rows = [...this._controls(state, code), [button("Refresh status", "status"), button("Balance", "balance")], bookButtons()];
     if (!state.running && !state.autoResumePending && !unresolved(state) && code !== "daily_limit") {
       rows.push([button("New series", "new")]);
@@ -558,7 +558,7 @@ class TelegramBot {
       "Stop prevents new entries; it does not close a position.",
       "Check order books a fill only on Polymarket evidence.",
       "/settlement checks the final round result. It does not request a start.",
-      "Paper agents: /agents /agents_report /agents_stop /agents_start /lab",
+      this._russian() ? "Бумажные агенты: /agents /agents_report /agents_stop /agents_start /lab" : "Paper agents: /agents /agents_report /agents_stop /agents_start /lab",
     ].join("\n"));
   }
 
