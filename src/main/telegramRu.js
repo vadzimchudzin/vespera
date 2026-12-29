@@ -63,7 +63,7 @@ const EXACT = new Map(Object.entries({
   "Ladder": "Лестница", "Trades": "Сделки", "Retry check": "Проверить ещё раз",
   "Mode switch blocked. Check the current position and orders.": "Режим не изменён. Проверьте текущую позицию и ордера.",
   "Menu": "Меню", "Refresh status": "Обновить", "Refresh balance": "Обновить баланс",
-  "Balance": "Баланс", "Strategy": "Стратегия", "Settings": "Настройки", "Help": "Помощь", "Admin": "Доступ",
+  "Balance": "Баланс", "Agents": "Агенты", "Strategy": "Стратегия", "Settings": "Настройки", "Help": "Помощь", "Admin": "Доступ",
   "Start Paper": "Старт · Пейпер", "Start dry run": "Старт · пробный прогон",
   "Start": "Старт", "Start LIVE": "Старт на реальные деньги", "Stop": "Стоп", "New series": "Новая серия",
   "Check order": "Проверить ордер", "Check settlement": "Проверить расчёт", "Cancel": "Отмена", "Stop auto-resume": "Отменить автозапуск",

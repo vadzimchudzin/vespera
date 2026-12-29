@@ -76,6 +76,12 @@ function validateName(value) {
   return name;
 }
 
+function withSetupFieldFallbacks(settings) {
+  const missing = Object.keys(SETUP_FIELD_FALLBACKS).filter((key) => !Object.hasOwn(settings, key));
+  if (!missing.length) return settings;
+  return { ...settings, ...Object.fromEntries(missing.map((key) => [key, SETUP_FIELD_FALLBACKS[key]])) };
+}
+
 /**
  * Fills fields that did not exist when the version was written and recomputes the
  * fingerprint, which now covers them. A version without these keys would otherwise
@@ -84,13 +90,14 @@ function validateName(value) {
 function upgradeVersion(row) {
   if (!row || typeof row !== "object" || Array.isArray(row) || !row.settings ||
       typeof row.settings !== "object" || Array.isArray(row.settings)) return row;
-  const missing = Object.keys(SETUP_FIELD_FALLBACKS).filter((key) => !Object.hasOwn(row.settings, key));
-  if (!missing.length) return row;
-  const settings = { ...row.settings };
-  for (const key of missing) settings[key] = SETUP_FIELD_FALLBACKS[key];
-  const upgraded = { ...row, settings };
-  try { upgraded.fingerprint = fingerprint(settings, row.signalTimeframe, row.marketTimeframe); } catch { /* validateVersion reports it */ }
-  return upgraded;
+  const settings = withSetupFieldFallbacks(row.settings);
+  if (settings === row.settings) return row;
+  // A missing field is not evidence that this row is a valid legacy version.
+  // Verify its original identity before assigning a new fingerprint.
+  try {
+    if (row.fingerprint !== fingerprint(row.settings, row.signalTimeframe, row.marketTimeframe)) return row;
+    return { ...row, settings, fingerprint: fingerprint(settings, row.signalTimeframe, row.marketTimeframe) };
+  } catch { return row; } // Let the caller's validator reject malformed rows.
 }
 
 function validateVersion(row) {
@@ -342,7 +349,10 @@ class SetupStore {
     if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).sort().join(",") !== expected || value.schemaVersion !== 1) {
       throw fail("invalid_setup_import");
     }
-    const settings = validateSetupSettings(value.settings);
+    // Schema v1 exports from V2money had neither execution field and no hash.
+    const source = value.settings;
+    const settings = validateSetupSettings(source && typeof source === "object" && !Array.isArray(source)
+      ? withSetupFieldFallbacks(source) : source);
     if (value.signalTimeframe !== value.marketTimeframe || value.marketTimeframe !== settings.timeframe) throw fail("timeframe_mismatch");
     return this.saveSetup({ name: validateName(value.name), settings, signalTimeframe: value.signalTimeframe, marketTimeframe: value.marketTimeframe });
   }

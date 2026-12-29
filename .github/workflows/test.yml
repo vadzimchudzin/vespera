@@ -6,6 +6,7 @@ on:
     branches:
       - "hoplite/**"
       - main
+      - V2money
 
 permissions:
   contents: read

@@ -128,13 +128,12 @@ class ReplayBook {
     return this.run.trades.reduce((sum, trade) => new Date(trade.ts).toISOString().slice(0, 10) === day ? sum + Number(trade.pnl) : sum, 0);
   }
 
-  async advance(bar, { canEnter = true } = {}) {
+  settleRound(bar) {
     const validated = validateBars([bar], this.settings.timeframe, { now: this.now() })[0];
-    const last = this.bars.at(-1);
-    if (last && validated.openTs <= last.openTs) return null;
-    this.bars.push(validated);
-    if (this.bars.length > MAX_DATA_BARS) this.bars.splice(0, this.bars.length - MAX_DATA_BARS);
-    const interval = INTERVAL_MS[this.settings.timeframe];
+    return this._settleValidatedRound(validated);
+  }
+
+  _settleValidatedRound(validated) {
     const open = this.broker.openBet;
     if (open && validated.openTs === open.roundOpenTs && validated.closeTs === open.roundCloseTs) {
       const settled = this.broker.settle(validated);
@@ -150,8 +149,22 @@ class ReplayBook {
         else this.risk.onLoss(Number(settled.sizeUsd) + Number(settled.feeUsd));
         this.run.trades.push(settled);
         this.onChange(this.run);
+        return settled;
       }
     }
+    return null;
+  }
+
+  async advance(bar, { canEnter = true } = {}) {
+    const validated = validateBars([bar], this.settings.timeframe, { now: this.now() })[0];
+    const last = this.bars.at(-1);
+    const interval = INTERVAL_MS[this.settings.timeframe];
+    this._settleValidatedRound(validated);
+    if (last && validated.openTs <= last.openTs) return null;
+    // Do not seed an EMA across a hole in the underlying feed.
+    if (last && validated.openTs - last.openTs !== interval) this.bars = [];
+    this.bars.push(validated);
+    if (this.bars.length > MAX_DATA_BARS) this.bars.splice(0, this.bars.length - MAX_DATA_BARS);
     const index = this.bars.length - 1;
     const lookback = signalLookback(this.settings);
     if (!canEnter || this.run.trades.length >= MAX_TRADES || this.broker.openBet || !this.risk.canOpen() || !isContiguous(this.bars, index, this.settings.timeframe, lookback)) return null;
@@ -324,9 +337,7 @@ class ResearchRunner {
         const bar = allBars[i];
         const inRange = i >= warmupBars.length;
         const hasSettlementBar = allBars[i + 1]?.openTs === bar.closeTs + 1;
-        // A gap invalidates the indicator state. Do not carry an EMA over an
-        // unknown interval or infer a return from a different round.
-        if (i > 0 && allBars[i - 1].closeTs + 1 !== bar.openTs) replay.bars = [];
+        // Do not infer a return from a different round.
         await replay.advance(bar, { canEnter: inRange && hasSettlementBar });
       }
       run.period = { fromTs: reportBars[0]?.openTs ?? null, toTs: reportBars.at(-1)?.closeTs ?? null, bars: reportBars.length, warmupBars: warmupBars.length, requestedBars: sampleSize,
@@ -347,8 +358,10 @@ class ResearchRunner {
   _bindStream(stream) {
     stream.unsubscribe?.();
     stream.unsubscribe = stream.market.on((event, payload) => {
-      if (event === "bar_close") {
-        stream.queue = stream.queue.then(() => this._serial(() => this._onStreamBar(stream, payload)))
+      if (event === "bar_close" || event === "history") {
+        stream.queue = stream.queue.then(() => this._serial(() => event === "bar_close"
+          ? this._onStreamBar(stream, payload)
+          : this._settleFromHistory(stream, payload?.bars)))
           .catch((error) => this._streamError(stream, error));
       }
     });
@@ -370,9 +383,10 @@ class ResearchRunner {
       if ((market.bars?.length || 0) < period) await market.loadHistory?.(MAX_DATA_BARS, { emitHistory: false });
       const seed = validateBars(market.bars || [], setup.settings.timeframe, { now: this.now() }).slice(-MAX_DATA_BARS);
       const replay = this.runners.get(run.id);
+      this._settleFromBars(replay, seed);
       if (!replay.bars.length) replay.bars = seed;
       else {
-        const latest = replay.bars.at(-1)?.openTs || 0;
+        const latest = replay.bars.at(-1)?.openTs ?? -1;
         for (const bar of seed) {
           if (bar.openTs <= latest) continue;
           await replay.advance(bar, { canEnter: false });
@@ -400,7 +414,33 @@ class ResearchRunner {
     }
   }
 
+  _settleFromBars(replay, bars) {
+    const open = replay?.broker.openBet;
+    if (!open) return null;
+    const bar = bars.find((candidate) => candidate?.openTs === open.roundOpenTs && candidate.closeTs === open.roundCloseTs);
+    return bar ? replay.settleRound(bar) : null;
+  }
+
+  async _settleFromHistory(stream, bars) {
+    if (!Array.isArray(bars) || this.streams.get(stream.key) !== stream ||
+        `${stream.market.symbol}:${stream.market.timeframe}` !== stream.key) return;
+    // REST recovery can see a missing exact round after WebSocket has already
+    // advanced past it. Settle that round without replaying historical entries.
+    for (const id of [...stream.runs]) {
+      const run = this.store.value.runs.find((item) => item.id === id);
+      const replay = this.runners.get(id);
+      if (!run || !this._settleFromBars(replay, bars)) continue;
+      run.paperState = replay.state();
+      run.stats = makeStats(run);
+      this._persist();
+      this.onEvent({ type: "research_update", payload: this.snapshotRun(run) });
+      if (!run.running) stream.runs.delete(id);
+    }
+    await this._releaseStreamIfIdle(stream);
+  }
+
   async _onStreamBar(stream, bar) {
+    if (this.streams.get(stream.key) !== stream) return;
     if (stream.market.symbol !== stream.key.split(":")[0] || stream.market.timeframe !== stream.key.split(":")[1]) {
       stream.unsubscribe?.();
       stream.market = this.marketFactory({ symbol: stream.key.split(":")[0], timeframe: stream.key.split(":")[1] });
@@ -412,7 +452,8 @@ class ResearchRunner {
         const run = this.store.value.runs.find((item) => item.id === id);
         const replay = this.runners.get(id);
         if (!run || !replay || !bars.length) continue;
-        const latest = replay.bars.at(-1)?.openTs || 0;
+        this._settleFromBars(replay, bars);
+        const latest = replay.bars.at(-1)?.openTs ?? -1;
         for (const historical of bars) if (historical.openTs > latest) await replay.advance(historical, { canEnter: false });
         run.bars = replay.bars;
         run.paperState = replay.state();
@@ -600,7 +641,7 @@ class ResearchRunner {
   }
 
   snapshotRun(run) {
-    const balance = run.paperState?.balance || run.startingBalance;
+    const balance = run.paperState?.balance ?? run.startingBalance;
     return {
       id: run.id, setup: structuredClone(run.setup), name: run.setup.name,
       mode: run.mode, status: run.status, running: Boolean(run.running), balance,
