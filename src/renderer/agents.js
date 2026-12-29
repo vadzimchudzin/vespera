@@ -140,6 +140,8 @@
     return String(r.op || "");
   }
 
+  const LAB_STAGES = { certified: ["прошла проверку", "certified"], forward: ["под наблюдением", "watched"], retired: ["снята", "retired"], rejected: ["отклонена", "rejected"] };
+
   function journalText(r) {
     const who = r.agentId ? `${r.agentId} ${typeName(r.type)}` : "";
     switch (r.kind) {
@@ -157,6 +159,10 @@
         : `${say("Контроль", "Watch")} · ${who}: ${watchName(r.code)} ${say("дольше 3 мин", "for over 3 min")}${r.error ? ` (${reason(r.error)})` : ""}`;
       case "roster": return `${say("Состав", "Roster")} · ${who}: ${OPS[r.op] ? pick(OPS[r.op]) : r.op}${r.reason ? ` — ${noteText(r.reason)}` : ""}`;
       case "ai": return `${say("ИИ", "AI")} · ${r.task}${r.answered != null ? `: ${r.answered}/${r.asked}` : ""}${Array.isArray(r.applied) && r.applied.length ? `: ${r.applied.join(", ")}` : ""} · ${usd(r.costUsd, 4)}`;
+      case "lab":
+        if (r.op === "buy") return `${say("Лаборатория: покупка", "Lab: buy")} ${r.yes ? "YES" : "NO"} «${r.question}» ${usd(r.stake)} @ ${Number(r.ask).toFixed(3)}`;
+        if (r.op === "close") return `${say("Лаборатория: итог", "Lab: settled")} «${r.question}» → ${signed(r.pnl)}`;
+        return `${say("Лаборатория", "Lab")}: ${LAB_STAGES[r.op] ? pick(LAB_STAGES[r.op]) : r.op} — ${r.text || ""}`;
       case "ai_error": return `${say("ИИ: ошибка", "AI error")} ${r.code || ""}`;
       case "lane":
         if (r.op === "start") return `${who}: ${say("запущен", "started")}`;
@@ -181,7 +187,7 @@
     ["digestMin", "Сводка в Telegram, мин (0 — сразу)", "Telegram digest, min (0 — at once)"], ["reportHourUtc", "Отчёт за сутки, час UTC", "Daily report, UTC hour"],
   ];
   const TOGGLES = [["aiEnabled", "ИИ для агентов", "AI for the agents"], ["notifyTrades", "Сделки в Telegram", "Trades to Telegram"]];
-  const TABS = [["agents", ["Агенты", "Agents"]], ["v2", ["V2", "V2"]], ["positions", ["Позиции", "Positions"]], ["candidates", ["Кандидаты", "Candidates"]],
+  const TABS = [["agents", ["Агенты", "Agents"]], ["v2", ["V2", "V2"]], ["lab", ["Лаборатория", "Lab"]], ["positions", ["Позиции", "Positions"]], ["candidates", ["Кандидаты", "Candidates"]],
     ["journal", ["Журнал", "Journal"]], ["report", ["Отчёт", "Report"]], ["settings", ["Настройки", "Settings"]]];
 
   const ui = { open: false, s: null, tab: "agents", timer: 0, seq: 0, rseq: 0, busy: false, msg: null, msgTimer: 0, period: "day", report: null, resetAsk: false, resetCapital: 1000, side: null, v2Ask: false };
@@ -484,6 +490,26 @@
     return box;
   }
 
+  function labEl(s) {
+    const lab = s.lab;
+    if (!lab) return empty(say("Лаборатории нет на этой стороне: обновите Vespera там, где идёт исполнение.", "No lab on this side: update Vespera where execution runs."));
+    const c = lab.counts || {}, book = lab.book || {}, rules = lab.rules || [];
+    const box = h("div", null, h("div", { class: "ag-note" }, say("Лаборатория собирает завершённые рынки, придумывает правила, проверяет их на истории и затем на живых ценах. Бумажными деньгами торгует только правило, прошедшее живую проверку. Настоящих заявок здесь нет.",
+      "The lab collects resolved markets, invents rules, tests them on history and then on live prices. Only a rule that passed the live test trades paper money. It places no real orders.")));
+    if (!lab.running) box.append(h("div", { class: "ag-note" }, say("Лаборатория стоит: она работает, пока запущены агенты.", "The lab is stopped: it works while the agents run.")));
+    box.append(h("div", { class: "ag-cards" },
+      card(say("История", "History"), lab.history == null ? "—" : `${count(lab.history)} / ${count(lab.target)}`, say(`проверка с ${count(lab.needed)} рынков`, `testing from ${count(lab.needed)} markets`)),
+      card(say("Проверено", "Tested"), count(lab.tested), say(`под наблюдением ${c.forward || 0} · прошли ${c.certified || 0}`, `watched ${c.forward || 0} · certified ${c.certified || 0}`)),
+      card(say("Бумажный счёт", "Paper book"), signed(book.pnl), say(`закрыто ${book.settled || 0} · в позициях ${usd(book.exposure)}`, `settled ${book.settled || 0} · exposure ${usd(book.exposure)}`), tone(book.pnl))));
+    const errors = Object.entries(lab.errors || {});
+    if (errors.length) box.append(h("div", { class: "ag-note" }, errors.map(([k, v]) => h("div", null, `${k}: ${reason(v)}`))));
+    box.append(rules.length ? table([say("Правило", "Rule"), say("Стадия", "Stage"), say("История: сделок · средний итог", "History: trades · mean"), say("Вживую: сделок · средний итог", "Live: trades · mean"), say("Открыто", "Open")],
+      rules.map((r) => [r.text, LAB_STAGES[r.stage] ? pick(LAB_STAGES[r.stage]) : r.stage, r.test ? `${count(r.test.n)} · ${pct(r.test.mean)}` : "—",
+        r.forward && r.forward.n ? `${count(r.forward.n)} · ${pct(r.forward.mean)}` : "—", String(r.open)]))
+      : empty(say("Правил, прошедших проверку на истории, пока нет.", "No rule has passed the history test yet.")));
+    return box;
+  }
+
   function settingsEl(s) {
     const cfg = s.config || {}, lim = s.limits || {};
     const grid = h("div", { class: "ag-grid" });
@@ -525,7 +551,7 @@
   function contentEl() {
     const s = ui.s;
     if (!s || s.ok === false || s.error) return h("div");
-    const by = { agents: rosterEl, v2: v2El, positions: positionsEl, candidates: candidatesEl, journal: journalEl, report: reportEl, settings: settingsEl }[ui.tab] || rosterEl;
+    const by = { agents: rosterEl, v2: v2El, lab: labEl, positions: positionsEl, candidates: candidatesEl, journal: journalEl, report: reportEl, settings: settingsEl }[ui.tab] || rosterEl;
     return h("div", { class: "ag-content" }, by(s));
   }
 

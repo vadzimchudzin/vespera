@@ -268,4 +268,23 @@ function alertText(payload, locale = "en") {
   return text ? clip(text, 3800) : null;
 }
 
-module.exports = { statusText, digestText, haltText, rosterText, dailyText, alertText, tradeLine, typeName, usd, signed, pct, certText, cents };
+// --- the hypothesis lab -------------------------------------------------------------------------------------------
+const LAB_STAGES = { certified: ["прошла проверку ✓", "certified ✓"], forward: ["под наблюдением", "watched"], retired: ["снята", "retired"], rejected: ["отклонена", "rejected"] };
+
+function labText(lab, locale) {
+  if (!lab) return say(locale, "Лаборатории на этой стороне нет.", "There is no lab on this side.");
+  const c = lab.counts || {}, book = lab.book || {};
+  const lines = [
+    say(locale, `Лаборатория гипотез (бумага) — ${lab.running ? "работает" : "стоит: запускается вместе с агентами"}`, `Hypothesis lab (paper) — ${lab.running ? "running" : "stopped: it starts with the agents"}`),
+    lab.history == null ? say(locale, "История ещё не загружена", "History not loaded yet") : say(locale, `История: ${count(lab.history)} рынков из ${count(lab.target)} (проверка с ${count(lab.needed)})`, `History: ${count(lab.history)} of ${count(lab.target)} markets (testing from ${count(lab.needed)})`),
+    say(locale, `Проверено гипотез: ${count(lab.tested)} · под наблюдением ${c.forward || 0} · прошли ${c.certified || 0} · снято ${c.retired || 0}`, `Tested: ${count(lab.tested)} · watched ${c.forward || 0} · certified ${c.certified || 0} · retired ${c.retired || 0}`),
+    say(locale, `Бумажный счёт: ${signed(book.pnl)} · закрыто ${book.settled || 0}, в плюс ${book.wins || 0} · в позициях ${usd(book.exposure)}`, `Paper book: ${signed(book.pnl)} · settled ${book.settled || 0}, ${book.wins || 0} won · exposure ${usd(book.exposure)}`),
+  ];
+  const top = (lab.rules || []).filter((h) => h.stage === "certified" || h.stage === "forward").slice(0, 5);
+  for (const h of top) lines.push("", `${say(locale, ...LAB_STAGES[h.stage])}: ${h.text}`, say(locale, `вживую ${h.forward?.n || 0} сделок, открыто ${h.open}`, `${h.forward?.n || 0} live trades, ${h.open} open`));
+  const errors = Object.entries(lab.errors || {});
+  if (errors.length) lines.push("", errors.map(([k, v]) => `${k}: ${netName(v, locale)}`).join("\n"));
+  return lines.join("\n");
+}
+
+module.exports = { labText, statusText, digestText, haltText, rosterText, dailyText, alertText, tradeLine, typeName, usd, signed, pct, certText, cents };

@@ -126,10 +126,14 @@ class Lab {
       const last = this.last[name];
       if (last != null && this.now() - last < every) continue;
       this.busy = name;
+      let done;
       try {
-        await this[`_${name}`](generation);
+        done = await this[`_${name}`](generation);
         delete this.errors[name];
-      } catch (error) { this._fail(name, error); } finally { this.busy = null; this.last[name] = this.now(); }
+      } catch (error) { this._fail(name, error); } finally {
+        this.busy = null;
+        if (done !== false) this.last[name] = this.now();   // false: not ready yet, do not wait a whole period
+      }
       if (generation !== this.generation) return;
       this._save();
     }
@@ -263,8 +267,9 @@ class Lab {
   async _propose() {
     if (!this.propose) return;
     const history = await this._loadHistory();
-    if (history.size < this.config.minMarkets) return;
+    if (history.size < this.config.minMarkets) return false;
     const ideas = await this.propose(this.summary());
+    if (ideas === false) return false;
     const sets = await this._sets();
     for (const raw of (Array.isArray(ideas) ? ideas : []).slice(0, 20)) {
       const rule = R.normalize(raw);

@@ -4,7 +4,7 @@ const https = require("https");
 const { toRussian, keyboardToRussian, guidanceRu } = require("./telegramRu");
 const { view: balanceView } = require("../shared/balance");
 const crypto = require("crypto");
-const { statusText: agentsStatusText, dailyText: agentsDailyText, alertText: agentsAlertText } = require("./agents/report");
+const { statusText: agentsStatusText, dailyText: agentsDailyText, alertText: agentsAlertText, labText: agentsLabText } = require("./agents/report");
 
 const REQUEST_TIMEOUT_MS = 12_000;
 const LONG_POLL_SECONDS = 8;
@@ -591,6 +591,7 @@ class TelegramBot {
     if (name === "/agents_stop") return this._agents(chatId, "stop");
     if (name === "/agents_start") return this._agents(chatId, "start");
     if (name === "/agents_report") return this._agents(chatId, "report");
+    if (name === "/lab") return this._agents(chatId, "lab");
     return this._help(chatId);
   }
 
@@ -694,7 +695,7 @@ class TelegramBot {
       await this._adminCommand(action === "approve" ? "/approve" : "/deny", [target], chatId, config);
       return;
     }
-    const agentsMatch = /^agents:(status|stop|start|report)$/.exec(data);
+    const agentsMatch = /^agents:(status|stop|start|report|lab)$/.exec(data);
     if (agentsMatch) {
       await this._agents(chatId, agentsMatch[1]);
       if (callbackId) {
@@ -795,6 +796,7 @@ class TelegramBot {
     return [
       [{ text: ru ? "Обновить" : "Refresh", callback_data: "agents:status" }, { text: ru ? "Отчёт за сутки" : "Daily report", callback_data: "agents:report" }],
       [{ text: ru ? "Старт" : "Start", callback_data: "agents:start" }, { text: ru ? "Аварийный стоп" : "Emergency stop", callback_data: "agents:stop" }],
+      [{ text: ru ? "Лаборатория" : "Lab", callback_data: "agents:lab" }],
     ];
   }
 
@@ -829,6 +831,7 @@ class TelegramBot {
         return this._reply(chatId, clip(agentsStatusText(result, locale)), this._agentsKeyboard());
       }
       const status = await this._call("agentsStatus");
+      if (action === "lab" && status?.ok !== false && !status?.error) return this._reply(chatId, clip(agentsLabText(status.lab, locale)), this._agentsKeyboard());
       return this._reply(chatId, clip(agentsStatusText(status, locale)), status?.ok === false || status?.error ? undefined : this._agentsKeyboard());
     } catch (error) {
       return this._reply(chatId, refused(error?.code || "agents_error"));

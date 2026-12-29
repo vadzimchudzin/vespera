@@ -157,6 +157,28 @@ async function main() {
     again.stop();
   }
 
+  // --- wired into the desk: runs with it, stops with it, shows in status and in Telegram ---------------------------
+  {
+    const { AgentDesk } = require("../agents/desk");
+    const { labText } = require("../agents/report");
+    const calls = [];
+    const fake = { running: false, start() { this.running = true; calls.push("start"); }, stop() { this.running = false; calls.push("stop"); },
+      summary: () => ({ running: fake.running, history: 10, target: 6000, needed: 1500, tested: 3, counts: { forward: 1 }, book: { pnl: 0, exposure: 0 },
+        rules: [{ stage: "forward", text: "rule text", forward: null, open: 0 }], errors: {} }) };
+    const offline = { async json() { throw new Error("offline"); }, async text() { throw new Error("offline"); } };
+    const desk = new AgentDesk({ root: tmp(), net: offline, lanes: {}, lab: fake, locale: () => "ru" });
+    desk.setContext({ active: true });
+    assert.ok(!fake.running, "the lab waits for the desk");
+    desk.start();
+    assert.ok(fake.running);
+    assert.match(labText(desk.status().lab, "ru"), /rule text/);
+    desk.kill();
+    assert.ok(!fake.running, "the emergency stop reaches the lab");
+    desk.resume();
+    desk.dispose();
+    assert.ok(!fake.running);
+  }
+
   console.log("lab.test.js ok");
 }
 

@@ -20,6 +20,7 @@ const { capacity, haltCheck, limitName, MAX_PER_MATCH, matchCount } = require(".
 const R = require("./roster");
 const { Brain } = require("./brain");
 const { createLanes } = require("./lanes");
+const { Lab } = require("../lab/lab");
 const { DEFAULT_CONFIG, LIMITS, fail, isRecord, num, dayKey, validateConfig, initialState, validateState } = require("./state");
 
 const TICK_MS = 60000;
@@ -80,7 +81,7 @@ async function eachLimit(items, limit, work) {
 }
 
 class AgentDesk {
-  constructor({ root, ai = null, net = null, proxy = null, now = () => Date.now(), onEvent = () => {}, locale = () => "en", tickMs = TICK_MS, autoTick = true, lanes } = {}) {
+  constructor({ root, ai = null, net = null, proxy = null, now = () => Date.now(), onEvent = () => {}, locale = () => "en", tickMs = TICK_MS, autoTick = true, lanes, lab } = {}) {
     if (!root) throw new TypeError("root is required");
     this.root = path.resolve(root);
     this.file = path.join(this.root, "desk.json");
@@ -119,6 +120,10 @@ class AgentDesk {
     this.lanes = lanes === undefined
       ? createLanes({ root: path.join(this.root, "lanes"), net: this.net, now, onEvent: (row) => this._laneEvent(row), proxy: this.proxy })
       : lanes || {};
+    // The hypothesis lab (paper only) keeps its own folder and book; it works while the desk works.
+    this.lab = lab === undefined
+      ? new Lab({ root: path.join(this.root, "lab"), net: this.net, now, autoRun: autoTick, propose: (summary) => this._labIdeas(summary), onEvent: (row) => this._labEvent(row) })
+      : lab;
   }
 
   say(ru, en) { return this.locale() === "ru" ? ru : en; }
@@ -248,7 +253,42 @@ class AgentDesk {
     return this.active && this.autoTick && !this.disposed && !this.error && st.running && !(st.halt && st.halt.reason === "manual");
   }
 
+  _labSync() {
+    if (!this.lab) return;
+    try {
+      if (this._lanesOn()) this.lab.start();
+      else if (this.lab.running) this.lab.stop();
+    } catch (error) { this._sourceError("lab", error); }
+  }
+
+  // Trades and promotions go to the journal; a rule that earned or lost its certificate also to Telegram.
+  _labEvent(row) {
+    const { kind, ...rest } = row;
+    if (kind === "lab_stage" && row.stage === "rejected") return;
+    this._journal({ kind: "lab", op: kind === "lab_trade" ? row.op : row.stage, ...rest, ...(kind === "lab_trade" ? {} : { text: row.text }) });
+    if (kind === "lab_stage") this._alert({ kind: "lab", stage: row.stage, text: row.text });
+  }
+
+  // New rules from the language model, on the same daily AI budget as the agents. false: not asked, try again later.
+  async _labIdeas(summary) {
+    if (!this.ai || typeof this.ai.agentQuery !== "function" || !this._aiStatus().available) return false;
+    const epoch = this.epoch;
+    const out = await this.brain.hypotheses(summary, this.now());
+    if (!this._current(epoch)) return false;
+    this._aiSpent({ ...out, asked: 1 });
+    this._journal({ kind: "ai", task: "lab", asked: 1, answered: out.ideas.length, costUsd: r6(out.costUsd), model: out.model });
+    this.dirty = true;
+    this._save();
+    return out.ideas;
+  }
+
+  _labView() {
+    if (!this.lab) return null;
+    try { return this.lab.summary(this.locale() === "ru" ? "ru" : "en"); } catch { return null; }
+  }
+
   _lanesSync() {
+    this._labSync();
     if (!this.lanes) return;
     const st = this.state, on = this._lanesOn();
     for (const [type, lane] of Object.entries(this.lanes)) {
@@ -416,7 +456,7 @@ class AgentDesk {
       const st = this.state, loc = this.locale() === "ru" ? "ru" : "en", stats = this._stats(), lanes = this._laneStatus();
       const capital = r2((st.config.agentCapitalPct / 100) * st.config.capitalUsd);
       return {
-        ...this._brief(lanes), v2: this._v2(lanes, true), config: { ...st.config }, limits: LIMITS, lastError: this.lastError, lastTickMs: this.lastTickMs,
+        ...this._brief(lanes), v2: this._v2(lanes, true), lab: this._labView(), config: { ...st.config }, limits: LIMITS, lastError: this.lastError, lastTickMs: this.lastTickMs,
         agents: st.roster.map((a) => ({
           id: a.id, type: a.type, kind: R.TYPES[a.type].kind, label: R.TYPES[a.type][loc], about: R.TYPES[a.type].about[loc],
           status: a.status, note: a.note, params: { ...a.params }, createdAt: a.createdAt, pausedAt: a.pausedAt,
@@ -678,6 +718,7 @@ class AgentDesk {
     this.timer = null;
     this.kickTimer = null;
     for (const lane of Object.values(this.lanes || {})) { try { lane.stop(); } catch { /* disposing */ } }
+    try { this.lab?.stop(); } catch { /* disposing */ }
     try { this.proxy?.close(); } catch { /* disposing */ }
     if (!this.disposed) this._save();
     this.active = false;

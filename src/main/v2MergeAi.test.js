@@ -76,7 +76,7 @@ test("Russian Telegram menu keeps Check Order and routes Agents to a distinct V2
   const bot = new TelegramBot({ store, host, getOwner: () => ({ owner: "server" }), transport: async () => {
     assert.fail("unexpected Telegram transport call");
   } });
-  const actions = bot._menuKeyboard("51").flat();
+  const actions = bot._menuKeyboard("51", {}, "order_outcome_unknown").flat();
   assert.ok(actions.some(({ callback_data }) => callback_data === "action:check"));
   assert.ok(actions.some(({ callback_data }) => callback_data === "action:agents"));
   // Stub only the reply transport so production command routing and report rendering still execute.

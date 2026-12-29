@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.0
+
+### Added
+
+- **Hypothesis lab (paper only).** Collects resolved Polymarket markets, tests rules on history and then on live prices, and lets only a certified rule trade a separate paper book. Runs with the agents; shown in Agents → Lab and Telegram `/lab`.
+
 ## 0.31.25
 
 ### Fixed
